@@ -82,7 +82,7 @@ class GeminiEmbedding(IEmbedding):
             )
             return res.embeddings[0].values
         except Exception as e:
-            logger.error(f"[GeminiEmbedding] Lỗi khi gọi API: {e}")
+            logger.error(f"[GeminiEmbedding] Lỗi khi gọi API: {e}", exc_info=True)
             # Trả về vector 0 nếu lỗi để hệ thống không crash (Fallback)
             return [0.0] * self._dimension
 
@@ -96,7 +96,7 @@ class GeminiEmbedding(IEmbedding):
             )
             return [e.values for e in res.embeddings]
         except Exception as e:
-            logger.error(f"[GeminiEmbedding] Lỗi khi gọi API embed_documents: {e}")
+            logger.error(f"[GeminiEmbedding] Lỗi khi gọi API embed_documents: {e}", exc_info=True)
             return [[0.0] * self._dimension for _ in texts]
 
 def get_embedding() -> IEmbedding:

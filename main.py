@@ -3,22 +3,19 @@ main.py - Điểm khởi chạy Background Daemon & Composition Root (Digital Sc
 Thực hiện Dependency Injection (DI) cho toàn bộ Layer 2/3/4 qua các hàm helper gọn nhẹ.
 """
 
-import os
-import sys
-from dotenv import load_dotenv
-
-load_dotenv()  # Nạp .env TRƯỚC khi import các module nội bộ (Rule A003)
-
-from src.shared.settings import validate
-
-validate()
-
 import functools
 import gc
 import logging
+import os
 import signal
+import sys
 import threading
+from pathlib import Path
 from typing import Any, Callable, Dict, Generator, Optional
+
+from dotenv import load_dotenv
+
+load_dotenv()  # Nạp .env TRƯỚC khi import các module nội bộ (Rule A003)
 
 if sys.stdout.encoding != "utf-8":
     try:
@@ -26,20 +23,25 @@ if sys.stdout.encoding != "utf-8":
     except Exception as exc:
         _ = exc
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-        logging.FileHandler("agent.log", encoding="utf-8"),
-    ],
+from src.shared.logging_setup import (
+    close_native_crash_log,
+    enable_native_crash_log,
+    install_exception_hooks,
+    install_qt_message_handler,
+    setup_logging,
 )
+
+setup_logging(enable_crash_log=False)
+install_exception_hooks()
 logger = logging.getLogger("Main")
-for _noisy in ("httpx", "apscheduler", "urllib3"):
-    logging.getLogger(_noisy).setLevel(logging.WARNING)
-for _err_only in ("neo4j.notifications", "transformers", "huggingface_hub"):
-    logging.getLogger(_err_only).setLevel(logging.ERROR)
+
+from src.shared.settings import validate
+
+try:
+    validate()
+except Exception as exc:
+    logger.critical("[Main] Cấu hình .env không hợp lệ: %s", exc, exc_info=True)
+    raise
 
 from src.shared.config import (
     FAST_LLM_MODEL,
@@ -66,7 +68,7 @@ def init_database() -> Any:
         logger.info("[Main] HybridRAG (Qdrant + Neo4j) đã sẵn sàng.")
         return rag
     except Exception as exc:
-        logger.error("[Main] Lỗi khởi tạo HybridRAG: %s", exc)
+        logger.error("[Main] Lỗi khởi tạo HybridRAG: %s", exc, exc_info=True)
         return None
 
 
@@ -246,6 +248,7 @@ def _cleanup_components(components: Dict[str, Any]) -> None:
             except Exception as exc:
                 logger.debug("[Cleanup] %s: %s", key, exc)
 
+    close_native_crash_log()
     gc.collect()
     logger.info("[Main] Đã dọn sạch tài nguyên.")
 
@@ -297,6 +300,7 @@ def _run_qt_cockpit(components: Dict[str, Any], process_fn: Optional[Callable]) 
     from src.ui.tray import setup_system_tray
 
     app = QApplication(sys.argv)
+    install_qt_message_handler()
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Digital Scholar")
 
@@ -344,6 +348,7 @@ def _safe_sync_profile(components: Dict[str, Any]) -> None:
 
 def main() -> None:
     """Điểm khởi chạy chính của Digital Scholar."""
+    enable_native_crash_log(Path(__file__).resolve().parent / "agent_crash.log")
     logger.info("[Main] Khởi động Digital Scholar V7.0-RC...")
     components: Dict[str, Any] = {}
     rag = init_database()
@@ -366,7 +371,7 @@ def main() -> None:
                 on_document_ingested=ingestion_svc.ingest_parsed_document if ingestion_svc else None,
             )
         except Exception as exc:
-            logger.error("[Main] Lỗi khởi động InboxWatcher: %s", exc)
+            logger.error("[Main] Lỗi khởi động InboxWatcher: %s", exc, exc_info=True)
     else:
         logger.warning("[Main] Bỏ qua Core AI & InboxWatcher vì Database không sẵn sàng.")
 

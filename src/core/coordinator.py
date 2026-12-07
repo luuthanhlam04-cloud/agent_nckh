@@ -11,6 +11,7 @@ from typing import Any, Dict, Generator, Optional
 from src.core.contracts.agent import InfoDomain, RequestOrigin, WorkingState
 from src.core.contracts.memory import CognitiveTrait
 from src.core.tool_registry import ToolRegistry
+from src.shared.logging_setup import trace_scope
 
 logger = logging.getLogger("Coordinator")
 
@@ -54,32 +55,34 @@ class RequestCoordinator:
 
     def process(self, user_input: Any) -> Generator[str, None, None]:
         """Điểm vào duy nhất từ AIWorker, trả về chuỗi stream cho UI."""
-        try:
-            intent_type, query, topic, extra = self._parse_input(user_input)
-            origin: RequestOrigin = extra.get("request_origin", "user_text")
-            domain = _map_intent_to_domain(intent_type)
-            ws = WorkingState(trace_id=uuid.uuid4().hex[:12], request_origin=origin, goal_domain=domain)
-            plan = self._registry.plan(
-                ws, prefer_write=(intent_type in ("EXPORT_DOCX", "memory_crud"))
-            )
-            logger.info("[Coordinator] Plan=%s", plan.format_summary())
-            if plan.blocked_reason:
-                yield plan.blocked_reason
-                return
+        trace_id = uuid.uuid4().hex[:12]
+        with trace_scope(trace_id):
+            try:
+                intent_type, query, topic, extra = self._parse_input(user_input)
+                origin: RequestOrigin = extra.get("request_origin", "user_text")
+                domain = _map_intent_to_domain(intent_type)
+                ws = WorkingState(trace_id=trace_id, request_origin=origin, goal_domain=domain)
+                plan = self._registry.plan(
+                    ws, prefer_write=(intent_type in ("EXPORT_DOCX", "memory_crud"))
+                )
+                logger.info("[Coordinator] Plan=%s", plan.format_summary())
+                if plan.blocked_reason:
+                    yield plan.blocked_reason
+                    return
 
-            if intent_type == "EXPORT_DOCX":
-                yield from self._handle_export(topic or query)
-            elif intent_type == "memory_crud":
-                yield from self._handle_memory_crud(query)
-            elif intent_type == "co_analyze":
-                yield from self._handle_co_analyze(query)
-            elif intent_type == "compare_papers":
-                yield from self._handle_compare_papers(query, extra)
-            else:
-                yield from self._handle_query(query, intent_type, extra)
-        except Exception as e:
-            logger.error("[Coordinator] Lỗi xử lý: %s", e, exc_info=True)
-            yield f"Lỗi hệ thống: {str(e)}"
+                if intent_type == "EXPORT_DOCX":
+                    yield from self._handle_export(topic or query)
+                elif intent_type == "memory_crud":
+                    yield from self._handle_memory_crud(query)
+                elif intent_type == "co_analyze":
+                    yield from self._handle_co_analyze(query)
+                elif intent_type == "compare_papers":
+                    yield from self._handle_compare_papers(query, extra, trace_id=trace_id)
+                else:
+                    yield from self._handle_query(query, intent_type, extra, trace_id=trace_id)
+            except Exception as e:
+                logger.error("[Coordinator] Lỗi xử lý: %s", e, exc_info=True)
+                yield f"Lỗi hệ thống: {str(e)}"
 
     def _parse_input(self, user_input: Any) -> tuple[str, str, str, dict]:
         if isinstance(user_input, dict):
@@ -147,7 +150,9 @@ class RequestCoordinator:
             lines.append(f"\n**Câu hỏi thảo luận tiếp:** {out.follow_up_question}")
         yield "\n".join(lines)
 
-    def _handle_compare_papers(self, query: str, extra: dict) -> Generator[str, None, None]:
+    def _handle_compare_papers(
+        self, query: str, extra: dict, trace_id: Optional[str] = None
+    ) -> Generator[str, None, None]:
         claims = list(extra.get("claims") or [])
         if not claims and self._rag is not None and hasattr(self._rag, "neo4j"):
             try:
@@ -158,7 +163,7 @@ class RequestCoordinator:
         if self._cross_paper is None or len(claims) < 2:
             if not claims:
                 yield "Chưa đủ ScientificClaim có bằng chứng trên Neo4j để đối chiếu trực tiếp; chuyển sang phân tích tổng hợp:\n\n"
-            yield from self._handle_query(query, "research_query", extra)
+            yield from self._handle_query(query, "research_query", extra, trace_id=trace_id)
             return
 
         comparisons, canvas_path = self._cross_paper.compare_claims(
@@ -180,13 +185,18 @@ class RequestCoordinator:
             lines.append(f"\n**Obsidian Canvas:** `{canvas_path}`")
         yield "\n".join(lines)
 
-    def _handle_query(self, query: str, intent_type: str, extra: dict) -> Generator[str, None, None]:
-        gen = self._orchestrator.run(
-            user_input=query,
-            intent=intent_type,
-            force_web=bool(extra.get("force_web", False)),
-            query_vector=extra.get("query_vector"),
-        )
+    def _handle_query(
+        self, query: str, intent_type: str, extra: dict, trace_id: Optional[str] = None
+    ) -> Generator[str, None, None]:
+        run_kwargs: Dict[str, Any] = {
+            "user_input": query,
+            "intent": intent_type,
+            "force_web": bool(extra.get("force_web", False)),
+            "query_vector": extra.get("query_vector"),
+        }
+        if trace_id is not None:
+            run_kwargs["trace_id"] = trace_id
+        gen = self._orchestrator.run(**run_kwargs)
         full_answer = ""
         if isinstance(gen, str):
             full_answer = gen

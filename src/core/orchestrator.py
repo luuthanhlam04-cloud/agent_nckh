@@ -5,6 +5,7 @@ orchestrator.py — Bộ não điều phối suy luận ReAct & Fast-Track.
 - Tách fast_worker (Flash) và deep worker (Pro) + tuân thủ Generator Law (A005).
 """
 import concurrent.futures
+import contextvars
 import gc
 import json
 import logging
@@ -21,6 +22,7 @@ from src.core.interfaces import ILLMClient, IMemoryStore
 from src.core.orchestrator_config import OrchestratorConfig, get_config_for_intent
 from src.core.prompt_builder import PromptBuilder, PromptContext
 from src.shared.config import FAST_LLM_MODEL, GEMINI_API_KEY, WORKER_MODEL
+from src.shared.logging_setup import trace_scope
 from src.shared.metrics import PipelineMetrics, timed
 
 if TYPE_CHECKING:
@@ -119,7 +121,7 @@ class SelfCritiqueAgent:
             raw = re.sub(r"```(?:json)?\s*|\s*```", "", response.text.strip())
             return SelfCritiqueResult.model_validate(json.loads(raw))
         except Exception as e:
-            logger.error("[SelfCritiqueAgent] Lỗi chấm điểm: %s. Fallback proceed.", e)
+            logger.error("[SelfCritiqueAgent] Lỗi chấm điểm: %s. Fallback proceed.", e, exc_info=True)
             return SelfCritiqueResult(
                 relevance_score=7.0,
                 answerability_score=7.0,
@@ -196,7 +198,7 @@ class ReActOrchestrator:
             state["metrics"].critique_score = critique.relevance_score
             return {**state, "critique": critique}
         except Exception as e:
-            logger.error("[ReAct:CRITIQUE] Lỗi: %s", e)
+            logger.error("[ReAct:CRITIQUE] Lỗi: %s", e, exc_info=True)
             return {
                 **state,
                 "critique": SelfCritiqueResult(
@@ -224,7 +226,7 @@ class ReActOrchestrator:
                 "search_iterations": current_iter + 1,
             }
         except Exception as e:
-            logger.error("[ReAct:WEB_SEARCH] Lỗi DuckDuckGo: %s", e)
+            logger.error("[ReAct:WEB_SEARCH] Lỗi DuckDuckGo: %s", e, exc_info=True)
             return {**state, "search_iterations": current_iter + 1}
 
     def _node_generate(self, state: AgentState) -> AgentState:
@@ -250,7 +252,7 @@ class ReActOrchestrator:
                 gen = llm.generate(system_prompt=system_prompt, user_prompt=user_prompt)
             return {**state, "final_answer": gen}
         except Exception as e:
-            logger.error("[ReAct:GENERATE] Lỗi LLM: %s", e)
+            logger.error("[ReAct:GENERATE] Lỗi LLM: %s", e, exc_info=True)
             return {**state, "final_answer": f"Xin lỗi, hệ thống gặp sự cố: {str(e)[:100]}", "error": str(e)}
 
     def _should_search(self, state: AgentState) -> bool:
@@ -283,7 +285,7 @@ class ReActOrchestrator:
                     )
                     return PromptBuilder.format_rag_context(chunks)
             except Exception as e:
-                logger.error("[FastTrack] Lỗi RAG: %s", e)
+                logger.error("[FastTrack] Lỗi RAG: %s", e, exc_info=True)
             return ""
 
         def _get_web() -> str:
@@ -294,15 +296,15 @@ class ReActOrchestrator:
                     results = DDGS().text(user_input, max_results=3)
                     return "\n".join(f"- {r['title']}: {r['body']}" for r in results)
             except Exception as e:
-                logger.error("[FastTrack] Lỗi Web: %s", e)
+                logger.error("[FastTrack] Lỗi Web: %s", e, exc_info=True)
             return ""
 
         ws = WorkingState(trace_id="fast", request_origin="user_text", goal_domain="paper_vault")
         rag_text = web_text = ""
         use_web = self._needs_live_web(user_input, force_web) or web_fetcher is not None
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            fut_rag = executor.submit(_get_rag)
-            fut_web = executor.submit(_get_web) if use_web else None
+            fut_rag = executor.submit(contextvars.copy_context().run, _get_rag)
+            fut_web = executor.submit(contextvars.copy_context().run, _get_web) if use_web else None
             try:
                 rag_text = fut_rag.result(timeout=timeout_sec)
                 ws.record_fact("rag_context", EpistemicState.KNOWN_TRUE if rag_text else EpistemicState.UNKNOWN, SourceHealth.FRESH, "vault")
@@ -336,12 +338,15 @@ class ReActOrchestrator:
         additional_context: Optional[List[Dict]],
         intent: str,
         query_vector: Optional[List[float]] = None,
+        trace_id: Optional[str] = None,
     ) -> Generator[str, None, None]:
         metrics = PipelineMetrics(
             query=user_input,
             intent=intent,
             conversation_id=getattr(self._memory, "session_id", ""),
         )
+        if trace_id:
+            metrics.trace_id = trace_id
         state: AgentState = {
             "user_input": user_input,
             "context_chunks": additional_context or [],
@@ -354,32 +359,39 @@ class ReActOrchestrator:
             "_is_fast": False,
             "query_vector": query_vector,
         }
-        state = self._node_retrieve(state)
-        state = self._node_critique(state)
-        while self._should_search(state):
-            prev_web_count = len(state.get("web_results", []))
-            state = self._node_web_search(state)
-            new_web = state.get("web_results", [])[prev_web_count:]
-            state["context_chunks"] = state["context_chunks"] + [
-                {"text": w, "source": "web_search", "page": 0, "score": 0.7} for w in new_web
-            ]
+        with trace_scope(metrics.trace_id):
+            state = self._node_retrieve(state)
             state = self._node_critique(state)
+            while self._should_search(state):
+                prev_web_count = len(state.get("web_results", []))
+                state = self._node_web_search(state)
+                new_web = state.get("web_results", [])[prev_web_count:]
+                state["context_chunks"] = state["context_chunks"] + [
+                    {"text": w, "source": "web_search", "page": 0, "score": 0.7} for w in new_web
+                ]
+                state = self._node_critique(state)
 
-        state = self._node_generate(state)
-        t0 = time.perf_counter()
-        answer = state["final_answer"]
-        if isinstance(answer, str):
-            metrics.llm_total_ms = (time.perf_counter() - t0) * 1000
-            yield answer
-        else:
-            first = True
-            for chunk in answer:
-                if first:
-                    metrics.llm_first_token_ms = (time.perf_counter() - t0) * 1000
-                    first = False
-                yield chunk
-            metrics.llm_total_ms = (time.perf_counter() - t0) * 1000
-        metrics.log_summary()
+            state = self._node_generate(state)
+            t0 = time.perf_counter()
+            answer = state["final_answer"]
+            if isinstance(answer, str):
+                metrics.llm_total_ms = (time.perf_counter() - t0) * 1000
+                yield answer
+            else:
+                first = True
+                for chunk in answer:
+                    if first:
+                        metrics.llm_first_token_ms = (time.perf_counter() - t0) * 1000
+                        first = False
+                    yield chunk
+                metrics.llm_total_ms = (time.perf_counter() - t0) * 1000
+            if hasattr(self._worker, "get_telemetry"):
+                calls = self._worker.get_telemetry(metrics.trace_id)
+                if calls:
+                    metrics.llm_calls = calls
+                    metrics.actual_model = str(calls[-1].get("actual_model", ""))
+                    metrics.degraded_fallback = any(bool(c.get("degraded", False)) for c in calls)
+            metrics.log_summary()
 
     def run(
         self,
@@ -388,6 +400,7 @@ class ReActOrchestrator:
         intent: str = "research_query",
         force_web: bool = False,
         query_vector: Optional[List[float]] = None,
+        trace_id: Optional[str] = None,
     ) -> Generator[str, None, None]:
         """Chạy toàn bộ luồng Fast-Track hoặc Deep-Track cho một câu hỏi."""
         config = get_config_for_intent(intent)
@@ -397,7 +410,11 @@ class ReActOrchestrator:
             )
             return
         yield from self._run_deep_track(
-            user_input, additional_context=additional_context, intent=intent, query_vector=query_vector
+            user_input,
+            additional_context=additional_context,
+            intent=intent,
+            query_vector=query_vector,
+            trace_id=trace_id,
         )
 
     def get_last_sources(self) -> list:
