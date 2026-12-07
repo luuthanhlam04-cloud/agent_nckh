@@ -1,0 +1,28 @@
+{
+  "paper_id": "P007",
+  "title": "Bounded Precondition Tool Planning and Closed-World Epistemic Guards",
+  "language": "en",
+  "year": 2025,
+  "sections": [
+    {
+      "section": "Abstract",
+      "page": 1,
+      "text": "Desktop research agents must separate Closed-World personal data from Open-World academic corpora to avoid false negative conclusions."
+    },
+    {
+      "section": "Methodology",
+      "page": 3,
+      "text": "When an external source health is UNAVAILABLE due to network or OAuth expiration, the planner maps missing facts to UNKNOWN rather than KNOWN_FALSE."
+    },
+    {
+      "section": "Experiments",
+      "page": 5,
+      "text": "Declarative ToolRegistry with bounded depth-2 precondition resolution eliminates unauthorized side effects from system-originated prompts."
+    },
+    {
+      "section": "Limitations",
+      "page": 7,
+      "text": "Scope: designed for single-user desktop research assistants with <= 20 tool operators rather than distributed enterprise workflows."
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+dataset_name: digital_scholar_pilot_v7_rc
+scope_note: >
+  Pilot & regression dataset (8 papers EN+VI, 30 gold claims, 20 questions, 8 conflict pairs).
+  NOT a generalizable cross-domain scientific benchmark.
+thresholds:
+  recall_at_5: 0.80
+  mrr: 0.70
+  claim_f1: 0.80
+  citation_accuracy: 0.95
+  evidence_coverage: 0.90
+  conflict_precision: 0.80
+  conflict_recall: 0.70
+  concept_mapping_accuracy: 0.85
+modes:
+  offline: Evaluates GroundingVerifier Citation Accuracy, Evidence Coverage, Conflict Precision/Recall, ConceptHub Accuracy, and Lexical Retrieval Recall@5/MRR deterministically. Cloud LLM Claim F1 and Cloud Dense Retrieval remain NOT_VERIFIED_OFFLINE.
+  live: Requires --live flag with real GEMINI_API_KEY / OPENROUTER_API_KEY outside sandbox.

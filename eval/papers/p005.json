@@ -1,0 +1,28 @@
+{
+  "paper_id": "P005",
+  "title": "Hệ Thống Truy Xuất Tri Thức Khoa Học Song Ngữ Anh-Việt Bằng ConceptHub",
+  "language": "vi",
+  "year": 2026,
+  "sections": [
+    {
+      "section": "Tóm tắt",
+      "page": 1,
+      "text": "Nghiên cứu đề xuất ConceptHub giúp chuẩn hóa thuật ngữ tiếng Việt và tiếng Anh về cùng canonical_id trên đồ thị tri thức."
+    },
+    {
+      "section": "Phương pháp",
+      "page": 3,
+      "text": "Tạo sinh tăng cường truy xuất (RAG) và Đồ thị tri thức (KG-RAG) được ánh xạ thông qua phễu từ viết tắt và từ đồng nghĩa song ngữ, giúp truy vấn tiếng Việt tìm trúng bài báo tiếng Anh."
+    },
+    {
+      "section": "Thực nghiệm",
+      "page": 5,
+      "text": "Trên tập 200 câu hỏi học thuật Anh-Việt, ConceptHub tăng độ chính xác ánh xạ khái niệm lên 91.0% và cải thiện MRR thêm 0.14."
+    },
+    {
+      "section": "Hạn chế",
+      "page": 6,
+      "text": "Hạn chế là không tự động gộp các khái niệm mới chỉ dựa trên cosine similarity để tránh hợp nhất nhầm các phương pháp khác vai trò."
+    }
+  ]
+}

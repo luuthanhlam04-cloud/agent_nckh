@@ -1,0 +1,28 @@
+{
+  "paper_id": "P008",
+  "title": "Dual-Surface Cognitive Profiles with Tombstone Invariants for Personal Assistants",
+  "language": "en",
+  "year": 2026,
+  "sections": [
+    {
+      "section": "Abstract",
+      "page": 1,
+      "text": "Bidirectional synchronization between Markdown notes and SQLite enables transparent inspection of agent cognitive memory."
+    },
+    {
+      "section": "Methodology",
+      "page": 3,
+      "text": "Tracking synced_to_md prevents unsynced voice memories from being falsely tombstoned after an unexpected crash before disk flush."
+    },
+    {
+      "section": "Experiments",
+      "page": 4,
+      "text": "Requiring >= 2 distinct calendar days AND independent topic contexts reduces spurious insight promotion by 63% across 30-day logs."
+    },
+    {
+      "section": "Limitations",
+      "page": 6,
+      "text": "Concurrent edits on both Markdown and SQLite still require user conflict resolution via an explicit conflict artifact."
+    }
+  ]
+}

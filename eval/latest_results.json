@@ -1,0 +1,27 @@
+{
+  "mode": "offline_deterministic",
+  "dataset_summary": {
+    "eval_papers_count": 8,
+    "gold_claims_count": 30,
+    "questions_count": 20,
+    "retrieval_queries_count": 20,
+    "conflict_pairs_count": 8,
+    "pilot_caveat": "Pilot & regression dataset (8 papers EN+VI, 30 gold claims, 20 questions, 8 conflict pairs). NOT a generalizable cross-domain scientific benchmark.\n"
+  },
+  "offline_verified_metrics": {
+    "lexical_recall_at_5": 1.0,
+    "lexical_mrr": 1.0,
+    "citation_accuracy": 1.0,
+    "evidence_coverage": 1.0,
+    "negative_grounding_probes_rejected": "2/2",
+    "conflict_precision": 1.0,
+    "conflict_recall": 1.0,
+    "concept_mapping_accuracy": 1.0
+  },
+  "live_cloud_metrics": {
+    "dense_rag_recall_at_5": "NOT_VERIFIED_OFFLINE",
+    "llm_claim_precision": "NOT_VERIFIED_OFFLINE",
+    "llm_claim_recall": "NOT_VERIFIED_OFFLINE",
+    "llm_claim_f1": "NOT_VERIFIED_OFFLINE"
+  }
+}

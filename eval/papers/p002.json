@@ -1,0 +1,23 @@
+{
+  "paper_id": "P002",
+  "title": "Graph-Assisted Retrieval Under Sparse Domain Conditions",
+  "language": "en",
+  "year": 2025,
+  "sections": [
+    {
+      "section": "Abstract",
+      "page": 1,
+      "text": "We evaluate graph-augmented RAG when entity extraction is sparse or noisy. Under low entity density, structural graph hops fail to improve dense retrieval."
+    },
+    {
+      "section": "Experiments",
+      "page": 4,
+      "text": "On LegalQA-Dense with top_k=5, HybridRAG scores 0.64 Recall@5, falling 5.2 points behind tuned BM25+Voyage reranking because legal clauses share generic section headers."
+    },
+    {
+      "section": "Limitations",
+      "page": 6,
+      "text": "Graph traversal assumes informative headings and rich canonical entity links; scanned PDFs with broken fonts violate this assumption."
+    }
+  ]
+}

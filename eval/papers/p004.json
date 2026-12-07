@@ -1,0 +1,23 @@
+{
+  "paper_id": "P004",
+  "title": "On-Policy PPO vs Offline DPO in Long-Horizon Math Benchmarks",
+  "language": "en",
+  "year": 2025,
+  "sections": [
+    {
+      "section": "Abstract",
+      "page": 1,
+      "text": "We compare PPO and DPO under matched compute budgets across multi-step reasoning benchmarks."
+    },
+    {
+      "section": "Experiments",
+      "page": 4,
+      "text": "On GSM8K math reasoning with 7B backbone models, DPO underperforms iterative PPO by 3.4 points when reward shaping penalizes early arithmetic drift."
+    },
+    {
+      "section": "Limitations",
+      "page": 5,
+      "text": "Offline DPO suffers from likelihood displacement when positive and negative reasoning traces share high token overlap."
+    }
+  ]
+}

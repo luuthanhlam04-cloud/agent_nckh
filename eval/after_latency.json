@@ -1,0 +1,62 @@
+{
+  "timestamp": "2026-12-06T03:18:27",
+  "query_count": 10,
+  "microbenchmarks_ms": {
+    "intent_sniffer": {
+      "count": 50.0,
+      "mean": 0.054,
+      "p50": 0.015,
+      "p95": 0.045
+    },
+    "parser_chunking": {
+      "count": 10.0,
+      "mean": 0.122,
+      "p50": 0.092,
+      "p95": 0.26
+    },
+    "sqlite_memory_rw": {
+      "count": 20.0,
+      "mean": 2.226,
+      "p50": 0.039,
+      "p95": 2.316
+    }
+  },
+  "historical_agent_log_ms": {
+    "embed_ms": {
+      "count": 3.0,
+      "mean": 0.0,
+      "p50": 0.0,
+      "p95": 0.0
+    },
+    "qdrant_ms": {
+      "count": 3.0,
+      "mean": 3887.333,
+      "p50": 0.0,
+      "p95": 10495.8
+    },
+    "llm_ttft_ms": {
+      "count": 3.0,
+      "mean": 697.667,
+      "p50": 0.0,
+      "p95": 1883.7
+    },
+    "llm_total_ms": {
+      "count": 3.0,
+      "mean": 697.667,
+      "p50": 0.0,
+      "p95": 1883.7
+    },
+    "stt_total_ms": {
+      "count": 3.0,
+      "mean": 10677.667,
+      "p50": 8813.0,
+      "p95": 13965.5
+    },
+    "tts_chunk_ms": {
+      "count": 3.0,
+      "mean": 1652.0,
+      "p50": 1203.0,
+      "p95": 2815.8
+    }
+  }
+}

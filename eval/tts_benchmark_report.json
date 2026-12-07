@@ -1,0 +1,17 @@
+{
+  "timestamp": "2026-12-06T03:18:33",
+  "sanitizer_ms_for_3_sentences": 50.134,
+  "peak_traced_mb": 0.009,
+  "providers": {
+    "edge": {
+      "available": true,
+      "live_tested": false
+    },
+    "vieneu_onnx_cpu": {
+      "available": false,
+      "gate_passed": false,
+      "reason": "Gói `vieneu` + trọng số ONNX chưa cài — dùng EdgeTTSProvider làm mặc định an toàn."
+    }
+  },
+  "active_default": "edge"
+}

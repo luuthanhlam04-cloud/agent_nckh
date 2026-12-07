@@ -1,0 +1,23 @@
+{
+  "paper_id": "P003",
+  "title": "Direct Preference Optimization for Reasoning Alignment",
+  "language": "en",
+  "year": 2024,
+  "sections": [
+    {
+      "section": "Abstract",
+      "page": 1,
+      "text": "Direct Preference Optimization (DPO) replaces reinforcement learning reward models with a closed-form binary cross-entropy objective over preference pairs."
+    },
+    {
+      "section": "Experiments",
+      "page": 4,
+      "text": "On GSM8K math reasoning with 7B backbone models, DPO outperforms PPO by 4.1 accuracy points while reducing GPU memory footprint by 42%."
+    },
+    {
+      "section": "Limitations",
+      "page": 6,
+      "text": "DPO assumes offline preference pairs cover out-of-distribution failure modes; iterative on-policy refresh is needed for theorem proving."
+    }
+  ]
+}

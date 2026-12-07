@@ -1,0 +1,28 @@
+{
+  "paper_id": "P001",
+  "title": "HybridRAG: Combining Vector Retrieval with Structural Document Graphs",
+  "language": "en",
+  "year": 2025,
+  "sections": [
+    {
+      "section": "Abstract",
+      "page": 1,
+      "text": "HybridRAG integrates dense vector search with Neo4j structural hierarchy to improve multi-hop retrieval on long technical PDFs. On academic QA benchmarks, HybridRAG reaches 88.5% Recall@5."
+    },
+    {
+      "section": "Methodology",
+      "page": 3,
+      "text": "Our Dual-Write pipeline maps child vector chunks back to parent context windows and section nodes. Parent-child expansion prevents fragmented citations across page breaks."
+    },
+    {
+      "section": "Experiments",
+      "page": 5,
+      "text": "On the PubMed-LongQA split with top_k=5, HybridRAG achieves 0.89 Recall@5 and 0.78 MRR compared to 0.71 Recall@5 for dense-only baseline."
+    },
+    {
+      "section": "Limitations",
+      "page": 7,
+      "text": "However, HybridRAG degrades on unindexed tabular financial spreadsheets without explicit schema normalization."
+    }
+  ]
+}

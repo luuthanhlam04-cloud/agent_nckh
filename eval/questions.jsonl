@@ -1,0 +1,20 @@
+{"question_id": "Q01", "query": "How does HybridRAG prevent fragmented citations across PDF page breaks?", "relevant_paper_ids": ["P001"]}
+{"question_id": "Q02", "query": "What Recall@5 and MRR does HybridRAG reach on PubMed-LongQA?", "relevant_paper_ids": ["P001"]}
+{"question_id": "Q03", "query": "When does HybridRAG fail to beat BM25+Voyage reranking?", "relevant_paper_ids": ["P002"]}
+{"question_id": "Q04", "query": "Why does graph traversal break on scanned PDFs with broken fonts?", "relevant_paper_ids": ["P002"]}
+{"question_id": "Q05", "query": "How much GPU memory does DPO save compared to PPO on GSM8K?", "relevant_paper_ids": ["P003"]}
+{"question_id": "Q06", "query": "Does DPO outperform or underperform PPO on GSM8K 7B models?", "relevant_paper_ids": ["P003", "P004"]}
+{"question_id": "Q07", "query": "What is likelihood displacement in offline DPO reasoning traces?", "relevant_paper_ids": ["P004"]}
+{"question_id": "Q08", "query": "ConceptHub làm sao nối truy vấn tiếng Việt sang bài báo tiếng Anh?", "relevant_paper_ids": ["P005"]}
+{"question_id": "Q09", "query": "Độ chính xác ánh xạ khái niệm của ConceptHub trên 200 câu hỏi Anh-Việt là bao nhiêu?", "relevant_paper_ids": ["P005"]}
+{"question_id": "Q10", "query": "Tại sao ConceptHub không tự động gộp khái niệm chỉ theo cosine similarity?", "relevant_paper_ids": ["P005"]}
+{"question_id": "Q11", "query": "GroundingVerifier kiểm chứng trích dẫn qua mấy mức?", "relevant_paper_ids": ["P006"]}
+{"question_id": "Q12", "query": "Citation Accuracy trên PDF hai cột có gạch nối xuống dòng đạt bao nhiêu?", "relevant_paper_ids": ["P006"]}
+{"question_id": "Q13", "query": "Hệ thống xử lý thế nào khi gặp PDF scan không có lớp text?", "relevant_paper_ids": ["P006"]}
+{"question_id": "Q14", "query": "What epistemic state is assigned when an external tool source is UNAVAILABLE?", "relevant_paper_ids": ["P007"]}
+{"question_id": "Q15", "query": "How does ToolRegistry prevent unauthorized side effects from system prompts?", "relevant_paper_ids": ["P007"]}
+{"question_id": "Q16", "query": "What is the design scope of the desktop ToolRegistry operator planner?", "relevant_paper_ids": ["P007"]}
+{"question_id": "Q17", "query": "How does synced_to_md protect voice memories during a crash?", "relevant_paper_ids": ["P008"]}
+{"question_id": "Q18", "query": "How much does 2-day plus independent context gating cut spurious promotions?", "relevant_paper_ids": ["P008"]}
+{"question_id": "Q19", "query": "How are concurrent Markdown and SQLite profile edits handled?", "relevant_paper_ids": ["P008"]}
+{"question_id": "Q20", "query": "So sánh kết quả của HybridRAG giữa PubMed-LongQA và LegalQA-Dense?", "relevant_paper_ids": ["P001", "P002"]}

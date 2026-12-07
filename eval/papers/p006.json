@@ -1,0 +1,28 @@
+{
+  "paper_id": "P006",
+  "title": "Kiểm Chứng Trích Dẫn Nguyên Văn Chống Ảo Giác Trong Hệ RAG Học Thuật",
+  "language": "vi",
+  "year": 2026,
+  "sections": [
+    {
+      "section": "Tóm tắt",
+      "page": 1,
+      "text": "Bài báo phân tích hiện tượng trích dẫn giả (citation hallucination) khi LLM tự sinh số trang hoặc đoạn văn không tồn tại trong tài liệu PDF."
+    },
+    {
+      "section": "Phương pháp",
+      "page": 2,
+      "text": "Bộ kiểm định GroundingVerifier đối chiếu theo 3 mức: exact match, NFC/ligature normalized match trên parent_text và từ chối tuyệt đối mọi quote sai trang."
+    },
+    {
+      "section": "Thực nghiệm",
+      "page": 4,
+      "text": "Trên dữ liệu bài báo hai cột có chữ nối gạch ngang cuối dòng, chuẩn hóa NFC kết hợp un-hyphenation giúp giữ Citation Accuracy đạt 96.8%."
+    },
+    {
+      "section": "Hạn chế",
+      "page": 5,
+      "text": "Với PDF scan dạng ảnh thuần không có lớp text, GroundingVerifier từ chối xuất trích dẫn nếu không có bộ OCR đi kèm."
+    }
+  ]
+}

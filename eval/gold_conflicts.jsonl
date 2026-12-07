@@ -1,0 +1,8 @@
+{"pair_id": "CF01", "claim_a": "C010", "claim_b": "C013", "label": "direct_contradiction", "note": "Both test DPO vs PPO on GSM8K 7B with opposing findings"}
+{"pair_id": "CF02", "claim_a": "C004", "claim_b": "C007", "label": "condition_divergence", "note": "PubMed-LongQA vs LegalQA-Dense condition split"}
+{"pair_id": "CF03", "claim_a": "C001", "claim_b": "C003", "label": "supports", "note": "Aligned positive capability claims on HybridRAG"}
+{"pair_id": "CF04", "claim_a": "C002", "claim_b": "C005", "label": "condition_divergence", "note": "Academic QA vs unindexed financial spreadsheets"}
+{"pair_id": "CF05", "claim_a": "C016", "claim_b": "C018", "label": "condition_divergence", "note": "Bilingual EN-VI mapping vs cross-role fuzzy merge restriction"}
+{"pair_id": "CF06", "claim_a": "C023", "claim_b": "C024", "label": "scope_divergence", "note": "Desktop side-effects vs scope:single-user desktop limit"}
+{"pair_id": "CF07", "claim_a": "C017", "claim_b": "C030", "label": "undetermined", "note": "C030 lacks explicit conditions for deterministic comparison"}
+{"pair_id": "CF08", "claim_a": "C019", "claim_b": "C021", "label": "condition_divergence", "note": "Text parent_text vs image-only scanned PDFs"}

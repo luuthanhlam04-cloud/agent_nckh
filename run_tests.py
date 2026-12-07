@@ -169,10 +169,13 @@ print("=" * 60)
 print("  TEST 4: HybridRAG - QdrantManager local + BUG-2/6 logic")
 print("=" * 60)
 try:
+    import gc
+    import shutil
+    import tempfile
     from src.db.hybrid_rag import QdrantManager, HybridRAG
 
-    # Test QdrantManager standalone (no Neo4j needed)
-    qdrant = QdrantManager()
+    _qdrant_tmp = tempfile.mkdtemp(prefix="ds_test4_")
+    qdrant = QdrantManager(storage_path=_qdrant_tmp)
 
     test_chunks = [
         {"text": "GraphRAG combines knowledge graphs and vector search for accurate retrieval.", "source": "test.pdf", "page": 1},
@@ -213,12 +216,14 @@ try:
     qdrant.close()
 
     # BUG-2: retrieve_context với Neo4j URI trống (graceful degradation)
-    rag = HybridRAG()  # Neo4j URI trống -> sẽ dùng fallback
+    rag = HybridRAG(qdrant=QdrantManager(storage_path=_qdrant_tmp))
     context = rag.retrieve_context("GraphRAG embedding model", top_k=3)
     check("BUG-2: retrieve_context OK without crash when Neo4j empty", True)
     check("BUG-2: context là list", isinstance(context, list))
 
     rag.close()
+    gc.collect()
+    shutil.rmtree(_qdrant_tmp, ignore_errors=True)
 
 except Exception as e:
     import traceback
