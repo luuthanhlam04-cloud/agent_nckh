@@ -18,6 +18,7 @@ Thumbs.db
 
 # Logs và Database cục bộ
 *.log
+*.log.*
 agent.log
 qdrant_storage/
 

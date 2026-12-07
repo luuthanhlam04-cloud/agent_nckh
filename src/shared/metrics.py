@@ -36,11 +36,14 @@ class PipelineMetrics:
     llm_ttft_ms: float = 0.0
     tts_ttfc_ms: float = 0.0
 
-    # Quality
+    # Quality & LLM Telemetry
     chunks_retrieved: int = 0
     critique_rounds: int = 0
     critique_score: float = 0.0
     web_search_used: bool = False
+    actual_model: str = ""
+    degraded_fallback: bool = False
+    llm_calls: list = field(default_factory=list)
 
     # Trace Tree Events
     trace_events: list = field(default_factory=list)
@@ -69,6 +72,7 @@ class PipelineMetrics:
         """Ghi log tóm tắt các chỉ số độ trễ chính của 1 lượt yêu cầu."""
         _log.info(
             "[Metrics] trace=%s req=%s conv=%s intent=%s "
+            "model=%s degraded=%s calls=%d "
             "embed=%.0fms qdrant=%.0fms planner=%.0fms critique=%.0fms "
             "llm_ttft=%.0fms llm_total=%.0fms tts_ttfc=%.0fms "
             "chunks=%d rounds=%d web=%s",
@@ -76,6 +80,9 @@ class PipelineMetrics:
             self.request_id,
             self.conversation_id[:8],
             self.intent,
+            self.actual_model or "-",
+            self.degraded_fallback,
+            len(self.llm_calls),
             self.embedding_ms,
             self.qdrant_ms,
             self.planner_ms,
