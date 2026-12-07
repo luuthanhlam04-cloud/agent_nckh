@@ -23,7 +23,8 @@ class ContextManager:
                       user_query: str, 
                       rag_chunks: List[Dict[str, Any]], 
                       web_results: List[str], 
-                      conversation_history: str = "") -> PromptContext:
+                      conversation_history: str = "",
+                      cognitive_profile: str = "") -> PromptContext:
         """
         Xây dựng PromptContext, cắt bớt ngữ cảnh nếu vượt quá max_tokens.
         Thứ tự ưu tiên giữ lại: Query > History > RAG > Web.
@@ -87,5 +88,6 @@ class ContextManager:
             rag_context=rag_context,
             web_context=web_context,
             conversation_history=history_text,
-            doc_sources=list(doc_sources)
+            doc_sources=list(doc_sources),
+            cognitive_profile=cognitive_profile,
         )

@@ -1,116 +1,194 @@
 """
-src/core/coordinator.py — RequestCoordinator
-==============================================
-Tách từ main.py: process_user_input() → RequestCoordinator.
-
-Vai trò:
-  - Điều phối request từ UI (SpotlightWindow) đến đúng handler
-  - Routing intent: EXPORT_DOCX → DocxExporter, khác → Orchestrator
-  - Thêm conversation history vào context trước khi gọi Orchestrator
-  - Ghi lại memory sau khi nhận response đầy đủ
-
-Layer: Application (src/core/) — KHÔNG import Presentation (src/ui/).
+src/core/coordinator.py — RequestCoordinator (Application Orchestration Gateway).
+Kết nối UI với ToolRegistry, CoAnalystService, ProfileSyncService và ReActOrchestrator.
 """
+import hashlib
 import logging
-from typing import Generator, Optional, Any
+import re
+import uuid
+from typing import Any, Dict, Generator, Optional
+
+from src.core.contracts.agent import InfoDomain, RequestOrigin, WorkingState
+from src.core.contracts.memory import CognitiveTrait
+from src.core.tool_registry import ToolRegistry
 
 logger = logging.getLogger("Coordinator")
 
 
+def _map_intent_to_domain(intent_type: str) -> InfoDomain:
+    mapping: Dict[str, InfoDomain] = {
+        "EXPORT_DOCX": "report_export",
+        "co_analyze": "co_analysis",
+        "compare_papers": "cross_paper",
+        "memory_crud": "user_preference",
+        "daily_task": "live_web",
+        "research_query": "paper_vault",
+    }
+    return mapping.get(intent_type, "paper_vault")
+
+
 class RequestCoordinator:
-    """
-    Điểm kết nối giữa UI layer và Application layer.
+    """Điều phối request từ UI qua ToolRegistry tới đúng Service / Orchestrator."""
 
-    Trách nhiệm duy nhất:
-      - Nhận request từ SpotlightWindow
-      - Route đến đúng handler (DocxExporter / Orchestrator)
-      - Orchestrate memory: đọc context_history trước, ghi sau khi có response
-
-    KHÔNG chứa logic AI, KHÔNG import QWidget, KHÔNG chứa prompt.
-    """
-
-    def __init__(self, orchestrator, memory, consolidator=None):
-        """
-        Args:
-            orchestrator: ReActOrchestrator instance (dependency injection từ main.py)
-            memory      : ConversationMemory instance
-            consolidator: MemoryConsolidator instance (optional)
-        """
+    def __init__(
+        self,
+        orchestrator: Any,
+        memory: Any,
+        consolidator: Any = None,
+        tool_registry: Optional[ToolRegistry] = None,
+        co_analyst: Any = None,
+        profile_sync: Any = None,
+        memory_store: Any = None,
+        cross_paper: Any = None,
+        hybrid_rag: Any = None,
+    ) -> None:
         self._orchestrator = orchestrator
         self._memory = memory
         self._consolidator = consolidator
+        self._registry = tool_registry or ToolRegistry()
+        self._co_analyst = co_analyst
+        self._profile_sync = profile_sync
+        self._memory_store = memory_store
+        self._cross_paper = cross_paper
+        self._rag = hybrid_rag
 
     def process(self, user_input: Any) -> Generator[str, None, None]:
-        """
-        Entry point duy nhất từ UI: nhận request và dispatch đến đúng handler.
-
-        Args:
-            user_input: str (câu hỏi thuần) hoặc dict {intent, query, topic}
-
-        Yields:
-            str: chunks câu trả lời để stream lên UI
-        """
+        """Điểm vào duy nhất từ AIWorker, trả về chuỗi stream cho UI."""
         try:
-            intent_type, query, topic = self._parse_input(user_input)
-            logger.info("[Coordinator] Intent: %s | Query: %s...", intent_type, query[:60])
+            intent_type, query, topic, extra = self._parse_input(user_input)
+            origin: RequestOrigin = extra.get("request_origin", "user_text")
+            domain = _map_intent_to_domain(intent_type)
+            ws = WorkingState(trace_id=uuid.uuid4().hex[:12], request_origin=origin, goal_domain=domain)
+            plan = self._registry.plan(
+                ws, prefer_write=(intent_type in ("EXPORT_DOCX", "memory_crud"))
+            )
+            logger.info("[Coordinator] Plan=%s", plan.format_summary())
+            if plan.blocked_reason:
+                yield plan.blocked_reason
+                return
 
             if intent_type == "EXPORT_DOCX":
                 yield from self._handle_export(topic or query)
+            elif intent_type == "memory_crud":
+                yield from self._handle_memory_crud(query)
+            elif intent_type == "co_analyze":
+                yield from self._handle_co_analyze(query)
+            elif intent_type == "compare_papers":
+                yield from self._handle_compare_papers(query, extra)
             else:
-                yield from self._handle_query(query, intent_type)
-
+                yield from self._handle_query(query, intent_type, extra)
         except Exception as e:
             logger.error("[Coordinator] Lỗi xử lý: %s", e, exc_info=True)
             yield f"Lỗi hệ thống: {str(e)}"
 
-    def _parse_input(self, user_input: Any) -> tuple[str, str, str]:
-        """
-        Chuẩn hóa user_input thành (intent_type, query, topic).
-
-        Hỗ trợ:
-          - str: "câu hỏi thuần" → intent=research_query
-          - dict: {"intent": ..., "query": ..., "topic": ...}
-        """
+    def _parse_input(self, user_input: Any) -> tuple[str, str, str, dict]:
         if isinstance(user_input, dict):
-            intent_type = user_input.get("intent", "research_query")
-            query = user_input.get("query", "")
-            topic = user_input.get("topic", "")
-        else:
-            intent_type = "research_query"
-            query = str(user_input)
-            topic = ""
-        return intent_type, query, topic
+            return (
+                user_input.get("intent", "research_query"),
+                user_input.get("query", ""),
+                user_input.get("topic", ""),
+                user_input,
+            )
+        return "research_query", str(user_input), "", {}
 
     def _handle_export(self, topic: str) -> Generator[str, None, None]:
-        """Handler cho EXPORT_DOCX intent."""
         try:
             from src.services.docx_exporter import DocxExporter
-            exporter = DocxExporter(orchestrator=self._orchestrator)
-            _path, answer = exporter.export(topic=topic)
+
+            _path, answer = DocxExporter(orchestrator=self._orchestrator).export(topic=topic)
             yield answer
-        except ImportError:
-            yield (
-                f"Xuất báo cáo về '{topic}': thiếu thư viện python-docx. "
-                "Chạy: pip install python-docx"
-            )
         except Exception as e:
             logger.error("[Coordinator] Lỗi DocxExporter: %s", e, exc_info=True)
             yield f"Lỗi xuất báo cáo: {str(e)[:100]}"
 
-    def _handle_query(self, query: str, intent_type: str) -> Generator[str, None, None]:
-        """
-        Handler cho research_query và daily_task.
+    def _handle_memory_crud(self, query: str) -> Generator[str, None, None]:
+        if self._memory_store is None:
+            yield "Kho hồ sơ tư duy chưa sẵn sàng."
+            return
+        low = query.lower()
+        m_id = re.search(r"(mem_[A-Za-z0-9_]+)", query)
+        if ("xóa" in low or "quên" in low) and m_id:
+            ok = self._memory_store.mark_tombstone(m_id.group(1))
+            if self._profile_sync:
+                self._profile_sync.sync()
+            yield f"Đã xóa mềm ghi nhớ {m_id.group(1)}." if ok else f"Không tìm thấy {m_id.group(1)}."
+            return
 
-        Flow:
-          1. Chạy Orchestrator (streaming)
-          2. Thu thập full_answer
-          3. Ghi vào ConversationMemory sau khi stream xong
-        """
-        gen = self._orchestrator.run(user_input=query, intent=intent_type)
+        cleaned = re.sub(
+            r"^(?:lưu vào hồ sơ|cập nhật hồ sơ|nhớ giúp tôi)\s*(?:rằng|:)?\s*",
+            "",
+            query,
+            flags=re.IGNORECASE,
+        ).strip()
+        if not cleaned:
+            yield "Bạn muốn lưu nội dung gì vào hồ sơ tư duy?"
+            return
+        mid = m_id.group(1) if m_id else f"mem_{hashlib.sha1(cleaned.encode('utf-8')).hexdigest()[:8]}"
+        self._memory_store.upsert_trait(
+            CognitiveTrait(memory_id=mid, block="thinking_style", statement=cleaned, source="manual", version=1)
+        )
+        if self._profile_sync:
+            self._profile_sync.sync()
+        yield f"Đã lưu vào Hồ sơ Tư duy (`{mid}`): {cleaned}"
+
+    def _handle_co_analyze(self, query: str) -> Generator[str, None, None]:
+        if self._co_analyst is None:
+            yield from self._handle_query(query, "research_query", {})
+            return
+        out = self._co_analyst.analyze(query=query)
+        lines = ["### Đồng Phân Tích Toàn Cảnh"]
+        if out.gems:
+            lines.append("\n**Phương pháp luận đáng học (Methodological Gems):**")
+            lines.extend(f"- {g.summary} `[{g.evidence_id}]`" for g in out.gems)
+        if out.caveats:
+            lines.append("\n**Chi tiết / Giả định ẩn (Hidden Caveats):**")
+            lines.extend(f"- **[{c.caveat_type}]** {c.summary} `[{c.evidence_id}]`" for c in out.caveats)
+        if out.follow_up_question:
+            lines.append(f"\n**Câu hỏi thảo luận tiếp:** {out.follow_up_question}")
+        yield "\n".join(lines)
+
+    def _handle_compare_papers(self, query: str, extra: dict) -> Generator[str, None, None]:
+        claims = list(extra.get("claims") or [])
+        if not claims and self._rag is not None and hasattr(self._rag, "neo4j"):
+            try:
+                claims = self._rag.neo4j.query_scientific_claims(topic=query, limit=40)
+            except Exception as exc:
+                logger.warning("[Coordinator] Không truy vấn được ScientificClaim từ Neo4j: %s", exc)
+
+        if self._cross_paper is None or len(claims) < 2:
+            if not claims:
+                yield "Chưa đủ ScientificClaim có bằng chứng trên Neo4j để đối chiếu trực tiếp; chuyển sang phân tích tổng hợp:\n\n"
+            yield from self._handle_query(query, "research_query", extra)
+            return
+
+        comparisons, canvas_path = self._cross_paper.compare_claims(
+            claims, topic=query[:60] or "Cross-Paper Analysis", export_canvas=True
+        )
+        if not comparisons:
+            yield "Không tìm thấy cặp luận điểm dùng chung CanonicalConcept giữa các bài báo phù hợp."
+            return
+        claims_by_id = {c.claim_id: c for c in claims}
+        lines = ["### Đối Chiếu Đa Bài Báo (Cross-Paper Reasoning)"]
+        for cmp_i in comparisons:
+            ev_a = claims_by_id.get(cmp_i.claim_a_id).evidence_id if cmp_i.claim_a_id in claims_by_id else cmp_i.claim_a_id
+            ev_b = claims_by_id.get(cmp_i.claim_b_id).evidence_id if cmp_i.claim_b_id in claims_by_id else cmp_i.claim_b_id
+            lines.append(
+                f"- **{cmp_i.paper_a} vs {cmp_i.paper_b} [`{cmp_i.relation}`]:** "
+                f"{cmp_i.reason} (`{ev_a}`, `{ev_b}`)"
+            )
+        if canvas_path:
+            lines.append(f"\n**Obsidian Canvas:** `{canvas_path}`")
+        yield "\n".join(lines)
+
+    def _handle_query(self, query: str, intent_type: str, extra: dict) -> Generator[str, None, None]:
+        gen = self._orchestrator.run(
+            user_input=query,
+            intent=intent_type,
+            force_web=bool(extra.get("force_web", False)),
+            query_vector=extra.get("query_vector"),
+        )
         full_answer = ""
-
         if isinstance(gen, str):
-            # Non-streaming fallback
             full_answer = gen
             yield gen
         else:
@@ -119,20 +197,19 @@ class RequestCoordinator:
                     full_answer += chunk
                     yield chunk
 
-        # Ghi memory SAU khi đã stream xong toàn bộ response
         if full_answer and self._memory is not None:
             try:
                 self._memory.add(user_input=query, agent_response=full_answer)
             except Exception as e:
                 logger.warning("[Coordinator] Không ghi được memory: %s", e)
 
-        # Gợi ý phản biện Socratic (Dialectic Thought Partner) cho các câu hỏi nghiên cứu
         is_research = intent_type == "research_query" or any(
-            k in query.lower() for k in ["nghiên cứu", "paper", "giả định", "gap", "điểm nghẽn", "rag", "mô hình", "thuật toán"]
+            k in query.lower() for k in ("nghiên cứu", "paper", "giả định", "gap", "rag", "mô hình", "thuật toán")
         )
         if is_research and full_answer and len(full_answer) > 80:
             try:
                 from src.services.research_journal import ResearchJournalService
+
                 yield ResearchJournalService.generate_socratic_prompt(topic=query)
-            except Exception as _e:
-                logger.debug("[Coordinator] Bỏ qua Socratic hint: %s", _e)
+            except Exception as e:
+                logger.debug("[Coordinator] Socratic hint skipped: %s", e)

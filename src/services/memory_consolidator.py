@@ -1,266 +1,284 @@
 """
-memory_consolidator.py - Tri nho Ngam dinh ban dem (Giai doan 5 - Refactored)
-==============================================================================
-Thay doi so voi phien ban cu:
-  - Xoa hoan toan vault_path / Profile.md dependency.
-  - Nhan IMemoryStore qua Dependency Injection thay vi duong dan thu muc.
-  - _write_profile() -> memory_store.save_daily_summary() (SQLite).
-  - Giu nguyen: APScheduler, check_and_catchup(), _reduce_with_gemini().
-
-Map-Reduce Pipeline:
-  Map   : Doc toan bo ConversationMemory._window
-  Reduce: Gemini Flash loc su kien rac (mo app, bat nhac) -> giu tri thuc
-  Write : memory_store.save_daily_summary() -> SQLite daily_summaries
-
-LUU Y QUAN TRONG:
-  - Dung BackgroundScheduler (thread-based), KHONG dung AsyncIOScheduler
-    vi AsyncIOScheduler yeu cau chay trong asyncio event loop hien tai,
-    xung dot voi Qt Event Loop dang giu Main Thread.
-  - last_consolidated_date duoc luu vao file .consolidation_state de
-    ton tai qua cac lan khoi dong lai (restart-persistent).
+memory_consolidator.py — Trí nhớ Ngầm định Ban đêm & Gating Đúc kết Hồ sơ Tư duy.
 """
-
-import os
+import gc
+import hashlib
 import json
 import logging
-import gc
-from datetime import date, datetime
-from pathlib import Path
-from typing import Optional
+import os
+import re
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional
 
+from pydantic import BaseModel, Field
+
+from src.core.contracts.memory import CognitiveTrait, TraitBlock
 from src.core.interfaces import IMemoryStore
+from src.core.prompt_builder import PromptBuilder
 
 logger = logging.getLogger("MemoryConsolidator")
 
-# File luu trang thai ngay cuoi cung da consolidate
-# Dat trong thu muc goc du an (ben canh main.py)
 _STATE_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
-    ".consolidation_state"
+    ".consolidation_state",
+)
+_CORE_BLOCKS: frozenset[str] = frozenset(
+    {"thinking_style", "collaboration_attitude", "research_taste"}
 )
 
-_REDUCE_SYSTEM_PROMPT = """
-Bạn là bộ lọc trí nhớ thông minh của một AI trợ lý nghiên cứu khoa học.
 
-Nhiệm vụ: Phân tích đoạn lịch sử hội thoại của ngày hôm nay và tạo bản tóm tắt ngắn gọn.
+class _TraitProposalItem(BaseModel):
+    block: str = "active_insight"
+    statement: str = ""
 
-Quy tắc lọc:
-- XÓA BỎ: các sự kiện thường nhật (mở app, bật nhạc, kiểm tra giờ, lệnh hệ điều hành, câu hỏi đơn giản)
-- GIỮ LẠI: kiến thức khoa học được thảo luận, khái niệm quan trọng, vấn đề nghiên cứu, phát hiện mới
-- CƯỜNG ĐỘ: giữ lại những chủ đề/từ khóa được nhắc đến nhiều lần (thể hiện sự quan tâm sâu)
 
-Định dạng đầu ra (Markdown, tiếng Việt):
-## Tri Thức Nổi Bật Trong Ngày
-[Tóm tắt ngắn gọn những gì đã học]
+class _TraitProposalBatch(BaseModel):
+    proposals: List[_TraitProposalItem] = Field(default_factory=list)
 
-## Các Chủ Đề Được Thảo Luận Nhiều
-[Danh sách bullet các chủ đề chính]
 
-## Ghi Chú Nghiên Cứu
-[Bất kỳ phát hiện hoặc vấn đề còn đang cần theo dõi]
+def _topic_keywords(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-zA-ZÀ-ỹ0-9_]{3,}", (text or "").lower())}
 
-Nếu không có nội dung học thuật nào đáng ghi lại, chỉ viết: "Không có nội dung học thuật trong ngày."
-""".strip()
+
+def _has_independent_context(existing_contexts: List[str], new_context: str) -> bool:
+    """Chống nhầm việc nhắc lại cùng 1 nguồn/chủ đề ở 2 ngày thành 2 bằng chứng độc lập."""
+    if not new_context.strip() or not existing_contexts:
+        return True
+    new_kw = _topic_keywords(new_context)
+    if not new_kw:
+        return True
+    for old_ctx in existing_contexts:
+        old_kw = _topic_keywords(old_ctx)
+        if not old_kw:
+            continue
+        union = new_kw | old_kw
+        jaccard = len(new_kw & old_kw) / len(union)
+        if jaccard >= 0.75:
+            return False
+    return True
 
 
 class MemoryConsolidator:
-    """
-    Quan ly viec hoi tu va luu tru tri nho dai han hang dem.
-
-    Dependency Injection (inject tu main.py):
-      memory       : ConversationMemory instance (bo nho ngan han RAM)
-      memory_store : IMemoryStore (SQLiteMemoryStore hoac bat ky impl nao)
-      gemini_key   : GEMINI_API_KEY de goi Flash
-    """
+    """Quản lý hội tụ trí nhớ dài hạn và đề xuất CognitiveTrait có kiểm soát."""
 
     def __init__(
         self,
-        memory,                        # ConversationMemory instance
-        memory_store: IMemoryStore,    # IMemoryStore (DIP)
+        memory: Any,
+        memory_store: IMemoryStore,
         gemini_api_key: str = "",
-    ):
-        self._memory       = memory
-        self._store        = memory_store
-        self._api_key      = gemini_api_key
-        self._scheduler    = None
-
-        logger.info("[MemoryConsolidator] Khoi tao voi SQLiteMemoryStore.")
-
-    # ── State Persistence ────────────────────────────────────────────────────
+        profile_sync: Any = None,
+    ) -> None:
+        self._memory = memory
+        self._store = memory_store
+        self._api_key = gemini_api_key
+        self._profile_sync = profile_sync
+        self._scheduler = None
+        logger.info("[MemoryConsolidator] Khởi tạo với IMemoryStore.")
 
     def _load_state(self) -> dict:
-        """Doc trang thai cuoi cung tu file .consolidation_state."""
         try:
             if os.path.exists(_STATE_FILE):
                 with open(_STATE_FILE, "r", encoding="utf-8") as f:
                     return json.load(f)
         except Exception as e:
-            logger.warning("[MemoryConsolidator] Khong doc duoc state: %s", e, exc_info=True)
+            logger.warning("[MemoryConsolidator] Không đọc được state: %s", e)
         return {"last_consolidated_date": None}
 
-    def _save_state(self, consolidated_date: date):
-        """Luu ngay consolidate moi nhat vao file .consolidation_state."""
+    def _save_state(self, consolidated_date: date) -> None:
+        tmp_path = f"{_STATE_FILE}.tmp"
         try:
-            with open(_STATE_FILE, "w", encoding="utf-8") as f:
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump({"last_consolidated_date": consolidated_date.isoformat()}, f)
+            os.replace(tmp_path, _STATE_FILE)
         except Exception as e:
-            logger.error("[MemoryConsolidator] Khong luu duoc state: %s", e, exc_info=True)
+            logger.error("[MemoryConsolidator] Không lưu được state: %s", e)
 
-    # ── Catch-up Logic ───────────────────────────────────────────────────────
-
-    def check_and_catchup(self):
-        """
-        [Risk 1 Fix] Kiem tra khi khoi dong: Neu may bi ngu dong va bo lo
-        cronjob dem truoc -> tu dong chay bu.
-
-        Goi ngay sau khi MemoryConsolidator duoc tao (trong main.py).
-        """
-        state    = self._load_state()
-        last_str = state.get("last_consolidated_date")
-
+    def check_and_catchup(self) -> None:
+        """Kiểm tra khi khởi động: chạy bù nếu bỏ lỡ ngày consolidate trước đó."""
+        last_str = self._load_state().get("last_consolidated_date")
         if last_str is None:
-            logger.info("[MemoryConsolidator] Lan chay dau tien, khong can catch-up.")
             return
-
         try:
             last_date = date.fromisoformat(last_str)
         except ValueError:
-            logger.warning("[MemoryConsolidator] State file bi hong, reset.")
             return
-
-        today = date.today()
-        if last_date < today:
-            days_missed = (today - last_date).days
-            logger.warning(
-                "[MemoryConsolidator] Bo lo %d ngay consolidate. "
-                "Dang chay bu...", days_missed
-            )
+        if last_date < date.today():
             self.run_consolidation(is_catchup=True)
-        else:
-            logger.info(
-                "[MemoryConsolidator] Trang thai hien tai: da consolidate ngay %s.", last_str
+
+    def propose_traits(
+        self,
+        proposals: List[Dict[str, str]],
+        session_day: Optional[str] = None,
+        topic_context: str = "",
+    ) -> List[CognitiveTrait]:
+        """
+        Áp dụng luật Gating cho các đề xuất đặc điểm tư duy:
+          - `manual`: BẤT KHẢ XÂM PHẠM (không ghi đè).
+          - `tombstone`: KHÔNG bao giờ tự ý hồi sinh.
+          - 3 khối cốt lõi -> luôn `pending_review`.
+          - `active_insight`: cần >= 2 ngày lịch VÀ ngữ cảnh quan sát độc lập mới chuyển `active`.
+        """
+        day_str = session_day or date.today().isoformat()
+        existing_all = self._store.get_traits()
+        by_id = {t.memory_id: t for t in existing_all}
+        by_stmt = {t.statement.strip().lower(): t for t in existing_all}
+        saved: List[CognitiveTrait] = []
+
+        for item in proposals:
+            block: TraitBlock = item.get("block", "active_insight")  # type: ignore[assignment]
+            stmt = (item.get("statement") or "").strip()
+            if not stmt:
+                continue
+            mid = item.get("memory_id") or f"mem_{hashlib.sha1(f'{block}:{stmt}'.encode('utf-8')).hexdigest()[:8]}"
+            prev = by_id.get(mid) or by_stmt.get(stmt.lower())
+
+            if prev is not None:
+                if prev.source == "manual" or prev.status == "tombstone":
+                    continue
+                days = sorted(set([*prev.distinct_session_ids, day_str]))
+                contexts = list(prev.topic_contexts)
+                indep_ok = _has_independent_context(contexts, topic_context)
+                if topic_context.strip() and topic_context.strip() not in contexts:
+                    contexts.append(topic_context.strip()[:160])
+
+                can_promote = block not in _CORE_BLOCKS and len(days) >= 2 and indep_ok
+                next_status = "active" if can_promote else "pending_review"
+                expires = (date.fromisoformat(day_str) + timedelta(days=30)).isoformat() if block == "active_insight" else prev.expires_at
+                updated = CognitiveTrait(
+                    memory_id=prev.memory_id,
+                    block=prev.block,
+                    statement=prev.statement,
+                    source="distilled",
+                    version=prev.version,
+                    distinct_session_ids=days,
+                    status=next_status,  # type: ignore[arg-type]
+                    expires_at=expires,
+                    synced_to_md=prev.synced_to_md,
+                    topic_contexts=contexts,
+                )
+                saved.append(self._store.upsert_trait(updated))
+                continue
+
+            days = [day_str]
+            contexts = [topic_context.strip()[:160]] if topic_context.strip() else []
+            expires = (date.fromisoformat(day_str) + timedelta(days=30)).isoformat() if block == "active_insight" else None
+            trait = CognitiveTrait(
+                memory_id=mid,
+                block=block,
+                statement=stmt,
+                source="distilled",
+                version=1,
+                distinct_session_ids=days,
+                status="pending_review",
+                expires_at=expires,
+                synced_to_md=False,
+                topic_contexts=contexts,
             )
+            saved.append(self._store.upsert_trait(trait))
+        return saved
 
-    # ── Core Pipeline ────────────────────────────────────────────────────────
-
-    def run_consolidation(self, is_catchup: bool = False):
-        """
-        Thuc hien Map-Reduce:
-          Doc lich su hoi thoai -> Gemini Flash -> SQLiteMemoryStore.
-
-        Dat safe: neu khong co API key hoac memory trong -> ghi note thong bao.
-        """
-        tag = "[CATCH-UP] " if is_catchup else ""
-        logger.info("[MemoryConsolidator] %sBat dau hoi tu tri nho...", tag)
-
-        # ── Map: doc conversation window ─────────────────────────────────────
-        if not self._memory or len(self._memory) == 0:
-            logger.info("[MemoryConsolidator] Khong co hoi thoai de hoi tu.")
-            self._store.save_daily_summary(
-                date.today().isoformat(),
-                "Khong co noi dung hoc thuat trong ngay."
-            )
-            self._save_state(date.today())
-            return
-
-        raw_log = self._memory.get_context_string()
-        logger.info("[MemoryConsolidator] Da map %d cau thoai.", len(self._memory))
-
-        # ── Reduce: goi Gemini Flash loc va tom tat ──────────────────────────
-        summary = self._reduce_with_gemini(raw_log)
-
-        # ── Write: luu vao SQLite thay vi Profile.md ─────────────────────────
-        self._store.save_daily_summary(date.today().isoformat(), summary)
-
-        gc.collect()
-        self._save_state(date.today())
-        logger.info("[MemoryConsolidator] %sHoan thanh. Da ghi vao SQLite.", tag)
-
-    def _reduce_with_gemini(self, raw_log: str) -> str:
-        """
-        Goi Gemini Flash de loc va tom tat chat log.
-        Fallback ve raw log neu API loi.
-        """
-        if not self._api_key:
-            logger.warning("[MemoryConsolidator] Khong co GEMINI_API_KEY. Fallback: luu raw log.")
-            return f"[Raw log - chua duoc hoi tu vi thieu API key]\n\n{raw_log}"
-
+    def _extract_trait_proposals(self, raw_log: str) -> List[Dict[str, str]]:
+        """Trích xuất ứng viên CognitiveTrait từ nhật ký hội thoại (có JSON Schema gating)."""
+        if not self._api_key or not raw_log.strip():
+            return []
         try:
             import google.genai as genai
             import google.genai.types as genai_types
 
-            client      = genai.Client(api_key=self._api_key)
-            user_prompt = (
-                f"Duoi day la lich su hoi thoai can loc va tom tat:\n\n"
-                f"{raw_log}\n\n"
-                f"Hay tao ban tom tat theo cau truc da duoc chi dinh."
-            )
-
-            response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
+            system_instruction, user_prompt = PromptBuilder.build_trait_extract_prompt(raw_log)
+            client = genai.Client(api_key=self._api_key)
+            resp = client.models.generate_content(
+                model="gemini-2.5-flash",
                 contents=user_prompt,
                 config=genai_types.GenerateContentConfig(
-                    system_instruction=_REDUCE_SYSTEM_PROMPT,
+                    system_instruction=system_instruction,
+                    response_mime_type="application/json",
+                    response_schema=_TraitProposalBatch,
+                    temperature=0.1,
+                    max_output_tokens=512,
+                ),
+            )
+            batch = _TraitProposalBatch.model_validate(json.loads(resp.text))
+            return [{"block": p.block, "statement": p.statement} for p in batch.proposals if p.statement.strip()]
+        except Exception as exc:
+            logger.warning("[MemoryConsolidator] Trait proposal extraction fallback: %s", exc)
+            return []
+
+    def run_consolidation(self, is_catchup: bool = False) -> None:
+        """Đồng bộ User_Profile -> Reduce ngày -> Gọi propose_traits() -> Sync lại ra Markdown."""
+        if self._profile_sync is not None:
+            try:
+                self._profile_sync.sync()
+            except Exception as e:
+                logger.warning("[MemoryConsolidator] ProfileSync trước consolidate lỗi: %s", e)
+
+        if not self._memory or len(self._memory) == 0:
+            self._store.save_daily_summary(date.today().isoformat(), "Không có nội dung học thuật trong ngày.")
+            self._save_state(date.today())
+            return
+
+        raw_log = self._memory.get_context_string()
+        summary = self._reduce_with_gemini(raw_log)
+        self._store.save_daily_summary(date.today().isoformat(), summary)
+
+        proposals = self._extract_trait_proposals(raw_log)
+        if proposals:
+            self.propose_traits(proposals, topic_context=summary[:160])
+            if self._profile_sync is not None:
+                try:
+                    self._profile_sync.sync()
+                except Exception as exc:
+                    logger.warning("[MemoryConsolidator] ProfileSync sau propose_traits lỗi: %s", exc)
+
+        gc.collect()
+        self._save_state(date.today())
+
+    def _reduce_with_gemini(self, raw_log: str) -> str:
+        if not self._api_key:
+            return f"[Raw log - thiếu API key]\n\n{raw_log}"
+        try:
+            import google.genai as genai
+            import google.genai.types as genai_types
+
+            system_instruction, user_prompt = PromptBuilder.build_daily_reduce_prompt(raw_log)
+            client = genai.Client(api_key=self._api_key)
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=user_prompt,
+                config=genai_types.GenerateContentConfig(
+                    system_instruction=system_instruction,
                     temperature=0.3,
                     max_output_tokens=1024,
                 ),
             )
-            summary = response.text.strip()
-            logger.info("[MemoryConsolidator] Gemini Flash da hoi tu %d ky tu.", len(summary))
-            return summary
-
+            return response.text.strip()
         except Exception as e:
-            logger.error(
-                "[MemoryConsolidator] Loi Gemini Flash: %s. Fallback raw log.", e, exc_info=True
-            )
-            return f"[Hoi tu that bai: {str(e)[:100]}]\n\n{raw_log}"
+            logger.error("[MemoryConsolidator] Lỗi Gemini Flash: %s", e, exc_info=True)
+            return f"[Hội tụ thất bại: {str(e)[:100]}]\n\n{raw_log}"
 
-    # ── Scheduler Lifecycle ──────────────────────────────────────────────────
-
-    def start_scheduler(self):
-        """
-        Khoi dong APScheduler BackgroundScheduler.
-        Cronjob 0:00 hang dem - thread rieng, khong block Qt.
-
-        QUAN TRONG: Dung BackgroundScheduler (thread-based), KHONG dung
-        AsyncIOScheduler de tranh conflict voi Qt Event Loop tren Main Thread.
-        """
+    def start_scheduler(self) -> None:
+        """Khởi động APScheduler BackgroundScheduler lúc 0:00 hằng đêm."""
         try:
             from apscheduler.schedulers.background import BackgroundScheduler
             from apscheduler.triggers.cron import CronTrigger
 
             self._scheduler = BackgroundScheduler(
-                job_defaults={"misfire_grace_time": 3600},
-                timezone="Asia/Ho_Chi_Minh",
+                job_defaults={"misfire_grace_time": 3600}, timezone="Asia/Ho_Chi_Minh"
             )
-
             self._scheduler.add_job(
                 func=self.run_consolidation,
                 trigger=CronTrigger(hour=0, minute=0),
                 id="nightly_memory_consolidation",
-                name="Hoi Tu Tri Nho Ban Dem",
                 replace_existing=True,
             )
-
             self._scheduler.start()
-            logger.info(
-                "[MemoryConsolidator] APScheduler da khoi dong. "
-                "Cronjob se chay luc 0:00 hang dem (Asia/Ho_Chi_Minh)."
-            )
-
-        except ImportError:
-            logger.warning(
-                "[MemoryConsolidator] apscheduler chua cai. "
-                "Cronjob bi tat. Chay: pip install apscheduler"
-            )
         except Exception as e:
-            logger.error("[MemoryConsolidator] Loi khoi dong scheduler: %s", e, exc_info=True)
+            logger.warning("[MemoryConsolidator] Scheduler disabled: %s", e)
 
-    def stop_scheduler(self):
-        """Dung scheduler khi app thoat."""
+    def stop_scheduler(self) -> None:
+        """Dừng scheduler khi thoát ứng dụng."""
         if self._scheduler and self._scheduler.running:
             try:
                 self._scheduler.shutdown(wait=False)
-                logger.info("[MemoryConsolidator] Scheduler da dung.")
             except Exception as e:
-                logger.error("[MemoryConsolidator] Loi dung scheduler: %s", e, exc_info=True)
+                logger.error("[MemoryConsolidator] Lỗi dừng scheduler: %s", e)
