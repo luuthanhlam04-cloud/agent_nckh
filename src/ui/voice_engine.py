@@ -86,8 +86,14 @@ class VoiceRecorder:
     VAD: audioop.rms (built-in Python, khong can webrtcvad).
     """
 
-    def __init__(self, on_silence_detected: Optional[callable] = None,
-                 on_chunk: Optional[callable] = None):
+    def __init__(
+        self,
+        on_silence_detected: Optional[callable] = None,
+        on_chunk: Optional[callable] = None,
+        on_level: Optional[callable] = None,
+        on_speech_start: Optional[callable] = None,
+        ignore_initial_ms: int = 150,
+    ) -> None:
         import pyaudio
         self._pa = pyaudio.PyAudio()
         self._stream = None
@@ -96,6 +102,9 @@ class VoiceRecorder:
         self._record_thread: Optional[threading.Thread] = None
         self._on_silence_detected = on_silence_detected
         self._on_chunk = on_chunk  # Sprint 3: callback nhan tung chunk de push real-time
+        self._on_level = on_level  # Callback nhan audio energy level cho UI visualizer
+        self._on_speech_start = on_speech_start
+        self._ignore_initial_ms = max(0, int(ignore_initial_ms))
         self._vad = SileroVAD(sample_rate=AUDIO_SAMPLE_RATE, threshold=0.55)
         frames_per_sec = AUDIO_SAMPLE_RATE / AUDIO_CHUNK_FRAMES
         self._pre_buffer = collections.deque(maxlen=int(0.5 * frames_per_sec))
@@ -182,69 +191,88 @@ class VoiceRecorder:
 
     # ── Private ───────────────────────────────────────────────────────────────
 
+    def _process_vad_frame(self, data: bytes, state: dict) -> bool:
+        """Xử lý 1 frame 30ms qua Silero VAD (bỏ qua 150ms đầu, mở stream sau >=250ms speech)."""
+        state["elapsed_frames"] += 1
+        if state["elapsed_frames"] <= state["ignore_frames"]:
+            return True
+
+        if self._on_level:
+            try:
+                import audioop
+                rms_val = audioop.rms(data, 2)
+                self._on_level(min(1.0, max(0.08, rms_val / 1200.0)))
+            except Exception as _e:
+                logger.warning("[VoiceRecorder] Loi tinh audio level: %s", _e)
+
+        is_speech = self._vad.is_speech(data) if self._vad else False
+        if is_speech:
+            state["silence_count"] = 0
+            state["speech_count"] += 1
+            if not state["has_spoken"] and state["speech_count"] >= state["min_speech_frames"]:
+                state["has_spoken"] = True
+                if self._on_speech_start:
+                    try:
+                        self._on_speech_start()
+                    except Exception as _e:
+                        logger.warning("[VoiceRecorder] on_speech_start error: %s", _e)
+                for pbf in self._pre_buffer:
+                    self._frames.append(pbf)
+                    if self._on_chunk:
+                        try:
+                            self._on_chunk(pbf)
+                        except Exception as _e:
+                            logger.debug("[VoiceRecorder] on_chunk prebuffer error: %s", _e)
+                logger.info("[VoiceRecorder] Silero VAD xác nhận tiếng nói (>=250ms). Bắt đầu ghi âm.")
+        else:
+            state["speech_count"] = 0
+            if state["has_spoken"]:
+                state["silence_count"] += 1
+            else:
+                self._pre_buffer.append(data)
+
+        if state["has_spoken"]:
+            self._frames.append(data)
+            if self._on_chunk:
+                try:
+                    self._on_chunk(data)
+                except Exception as _e:
+                    logger.debug("[VoiceRecorder] on_chunk error: %s", _e)
+
+        if len(self._frames) > state["max_total_frames"]:
+            logger.warning("[VoiceRecorder] Timeout %ds. Tu dong ngat mic.", RECORD_TIMEOUT_SEC)
+            self._is_recording = False
+            if self._on_silence_detected:
+                self._on_silence_detected()
+            return False
+
+        if state["has_spoken"] and state["silence_count"] > state["max_silence_frames"]:
+            logger.info("[VoiceRecorder] Im lặng > %.1fs sau khi nói. Tự động ngắt.", SILENCE_DURATION_SEC)
+            self._is_recording = False
+            if self._on_silence_detected:
+                self._on_silence_detected()
+            return False
+        return True
+
     def _record_loop(self) -> None:
         """Thu am lien tuc, phat hien giong noi bang Silero VAD (ONNX) voi pre-buffer."""
-        frames_per_sec     = AUDIO_SAMPLE_RATE / AUDIO_CHUNK_FRAMES
-        max_silence_frames = int(SILENCE_DURATION_SEC * frames_per_sec)
-        min_speech_frames  = int(0.3 * frames_per_sec)
-        max_total_frames   = int(RECORD_TIMEOUT_SEC * frames_per_sec)
-
-        silence_count: int = 0
-        speech_count: int  = 0
-        has_spoken: bool   = False
+        frames_per_sec = AUDIO_SAMPLE_RATE / AUDIO_CHUNK_FRAMES
+        state = {
+            "max_silence_frames": int(SILENCE_DURATION_SEC * frames_per_sec),
+            "min_speech_frames": max(1, int(0.25 * frames_per_sec)),
+            "ignore_frames": int((self._ignore_initial_ms / 1000.0) * frames_per_sec),
+            "max_total_frames": int(RECORD_TIMEOUT_SEC * frames_per_sec),
+            "silence_count": 0,
+            "speech_count": 0,
+            "elapsed_frames": 0,
+            "has_spoken": False,
+        }
 
         while self._is_recording and self._stream:
             try:
                 data = self._stream.read(AUDIO_CHUNK_FRAMES, exception_on_overflow=False)
-
-                is_speech = self._vad.is_speech(data) if self._vad else False
-
-                if is_speech:
-                    silence_count = 0
-                    speech_count += 1
-                    if not has_spoken and speech_count >= min_speech_frames:
-                        has_spoken = True
-                        # Đưa 500ms pre-buffer vào đầu để bảo toàn phụ âm đầu câu
-                        for pbf in self._pre_buffer:
-                            self._frames.append(pbf)
-                            if self._on_chunk:
-                                try:
-                                    self._on_chunk(pbf)
-                                except Exception as _e:
-                                    logger.debug("[VoiceRecorder] on_chunk prebuffer error: %s", _e)
-                        logger.info("[VoiceRecorder] Silero VAD phát hiện tiếng nói. Bắt đầu ghi âm.")
-                else:
-                    speech_count = 0
-                    if has_spoken:
-                        silence_count += 1
-                    else:
-                        self._pre_buffer.append(data)
-
-                if has_spoken:
-                    self._frames.append(data)
-                    if self._on_chunk:
-                        try:
-                            self._on_chunk(data)
-                        except Exception as _e:
-                            logger.debug("[VoiceRecorder] on_chunk error: %s", _e)
-
-                if len(self._frames) > max_total_frames:
-                    logger.warning("[VoiceRecorder] Timeout %ds. Tu dong ngat mic.", RECORD_TIMEOUT_SEC)
-                    self._is_recording = False
-                    if self._on_silence_detected:
-                        self._on_silence_detected()
+                if not self._process_vad_frame(data, state):
                     break
-
-                if has_spoken and silence_count > max_silence_frames:
-                    logger.info(
-                        "[VoiceRecorder] Phat hien im lang > %.1fs sau khi noi. Tu dong ngat.",
-                        SILENCE_DURATION_SEC
-                    )
-                    self._is_recording = False
-                    if self._on_silence_detected:
-                        self._on_silence_detected()
-                    break
-
             except OSError as e:
                 logger.error("[VoiceRecorder] Microphone ngat ket noi: %s", e, exc_info=True)
                 self._is_recording = False

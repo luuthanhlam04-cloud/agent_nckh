@@ -1,41 +1,31 @@
 """
-main.py - Diem Khoi chay Background Daemon (Entry Point)
-=========================================================
-Luong khoi dong (Giai doan 4 - Da tich hop PyQt6 Spotlight UI):
-  1. Load cau hinh tu .env
-  2. Khoi tao HybridRAG (Qdrant Local + Neo4j Cloud) - lazy init
-  3. Khoi dong InboxWatcher chay ngam giam sat 01_Inbox/
-  4. Khoi chay Spotlight UI (PyQt6) + System Tray + Global Hotkey
-  5. app.exec() giu tien trinh song (thay the while True)
-
-Yeu cau he thong:
-  - Chay voi quyen Administrator de bat phim tat toan cuc (keyboard library).
-  - File .env phai duoc dien day du truoc khi chay (xem README.md).
-  - PyQt6 phai duoc cai: pip install PyQt6
+main.py - Điểm khởi chạy Background Daemon & Composition Root (Digital Scholar V7.0-RC).
+Thực hiện Dependency Injection (DI) cho toàn bộ Layer 2/3/4 qua các hàm helper gọn nhẹ.
 """
 
 import os
 import sys
 from dotenv import load_dotenv
-load_dotenv()  # Phải nạp .env TRƯỚC khi import các module khác
+
+load_dotenv()  # Nạp .env TRƯỚC khi import các module nội bộ (Rule A003)
 
 from src.shared.settings import validate
+
 validate()
-import time
-import signal
-import logging
-import gc
+
 import functools
-from pathlib import Path
+import gc
+import logging
+import signal
+import threading
+from typing import Any, Callable, Dict, Generator, Optional
 
-# Fix loi Unicode khi in tieng Viet ra terminal (Windows)
-if sys.stdout.encoding != 'utf-8':
+if sys.stdout.encoding != "utf-8":
     try:
-        sys.stdout.reconfigure(encoding='utf-8')
-    except Exception as e:
-        _ = e  # Bỏ qua im lặng, gán biến giả để linter không flag pass
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception as exc:
+        _ = exc
 
-# --- Cau hinh Logging toan cuc ---
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
@@ -46,104 +36,92 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger("Main")
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("apscheduler").setLevel(logging.WARNING)
-logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)  # Suppress missing property warnings
-logging.getLogger("transformers").setLevel(logging.ERROR)
-logging.getLogger("huggingface_hub").setLevel(logging.ERROR)
-logging.getLogger("urllib3").setLevel(logging.WARNING)
+for _noisy in ("httpx", "apscheduler", "urllib3"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+for _err_only in ("neo4j.notifications", "transformers", "huggingface_hub"):
+    logging.getLogger(_err_only).setLevel(logging.ERROR)
 
-# --- Duong dan Obsidian Vault ---
-from src.shared.config import OBSIDIAN_VAULT_PATH
-VAULT_PATH = OBSIDIAN_VAULT_PATH or r"C:\Users\luuth\Documents\NCKH\Data"
+from src.shared.config import (
+    FAST_LLM_MODEL,
+    GEMINI_API_KEY,
+    NEO4J_URI,
+    OBSIDIAN_VAULT_PATH,
+)
+
+VAULT_PATH: str = OBSIDIAN_VAULT_PATH or r"C:\Users\luuth\Documents\NCKH\Data"
 
 
-# ==============================================================================
-#  Khoi tao cac thanh phan he thong (Giu nguyen tu Giai doan 1-3)
-# ==============================================================================
-
-def init_database():
-    """
-    Khoi tao ket noi HybridRAG (Qdrant + Neo4j).
-    Tra ve instance HybridRAG hoac None neu co loi nghiem trong.
-    [BUG-12 FIX] Don gian hoa: tra ve HybridRAG truc tiep thay vi tuple (None, HybridRAG).
-    """
+def init_database() -> Any:
+    """Khởi tạo HybridRAG (Qdrant + Neo4j) và trả về instance trực tiếp."""
     from src.db.hybrid_rag import HybridRAG
 
-    from src.shared.config import NEO4J_URI
-    neo4j_uri = NEO4J_URI
-
-    if not neo4j_uri or "dien" in neo4j_uri.lower():
+    if not NEO4J_URI or "dien" in NEO4J_URI.lower():
         logger.warning(
-            "[Main] NEO4J_URI chua duoc cau hinh trong .env.\n"
-            "       -> Qdrant van hoat dong, nhung Neo4j se bi skip.\n"
-            "       -> Dien thong tin Neo4j Aura vao .env de kich hoat do thi tri thuc."
+            "[Main] NEO4J_URI chưa cấu hình trong .env; dùng Qdrant và bỏ qua Neo4j."
         )
-        # [BUG-2 FIX] HybridRAG van duoc tra ve: retrieve_context() se tu xu ly
-        # loi Neo4j bang try/except graceful degradation ben trong.
         return HybridRAG()
 
     try:
         rag = HybridRAG()
-        logger.info("[Main] HybridRAG (Qdrant + Neo4j) da san sang.")
+        logger.info("[Main] HybridRAG (Qdrant + Neo4j) đã sẵn sàng.")
         return rag
-    except Exception as e:
-        logger.error(f"[Main] Loi khoi tao HybridRAG: {e}")
+    except Exception as exc:
+        logger.error("[Main] Lỗi khởi tạo HybridRAG: %s", exc)
         return None
 
 
-def init_watcher(hybrid_rag):
-    """Khoi dong InboxWatcher chay ngam."""
+def init_watcher(
+    hybrid_rag: Any,
+    llm_client: Any = None,
+    profile_path: Optional[str] = None,
+    on_profile_changed: Optional[Callable[[], None]] = None,
+    on_document_ingested: Optional[Callable[[str, list, Any], Any]] = None,
+) -> Any:
+    """Khởi động InboxWatcher theo dõi 01_Inbox/ và User_Profile.md."""
     from src.utils.watchdog_listener import start_watcher
 
-    watcher = start_watcher(vault_path=VAULT_PATH, hybrid_rag=hybrid_rag)
-    logger.info(f"[Main] InboxWatcher dang giam sat: {VAULT_PATH}/01_Inbox")
+    watcher = start_watcher(
+        vault_path=VAULT_PATH,
+        hybrid_rag=hybrid_rag,
+        llm_client=llm_client,
+        profile_path=profile_path,
+        on_profile_changed=on_profile_changed,
+        on_document_ingested=on_document_ingested,
+    )
+    logger.info("[Main] InboxWatcher đang giám sát: %s/01_Inbox", VAULT_PATH)
     return watcher
 
 
-def init_core_ai(hybrid_rag):
-    """
-    Khoi tao cac thanh phan AI loi voi co che Auto-Failover:
-    Primary: OpenRouterLLMClient
-    Secondary: GeminiLLMClient (gemini-2.5-flash)
-    Tra ve tuple (memory, orchestrator).
-    """
+def init_core_ai(hybrid_rag: Any) -> tuple[Any, Any]:
+    """Khởi tạo ConversationMemory + ReActOrchestrator (backward-compat helper)."""
     from src.core.conversation_memory import ConversationMemory
     from src.core.orchestrator import ReActOrchestrator
-    from src.infrastructure.llm.openrouter_client import OpenRouterLLMClient
-    from src.infrastructure.llm.gemini_client import GeminiLLMClient
     from src.infrastructure.llm.failover_client import FailoverLLMClient
+    from src.infrastructure.llm.gemini_client import GeminiLLMClient
+    from src.infrastructure.llm.openrouter_client import OpenRouterLLMClient
 
     memory = ConversationMemory()
-    primary = OpenRouterLLMClient()
-    secondary = GeminiLLMClient(model="gemini-2.5-flash")
-    worker = FailoverLLMClient(primary=primary, secondary=secondary)
-    orchestrator = ReActOrchestrator(hybrid_rag=hybrid_rag, worker=worker)
-
-    logger.info("[Main] ConversationMemory + ReActOrchestrator (voi FailoverLLMClient) da san sang.")
+    fast_worker = GeminiLLMClient(model=FAST_LLM_MODEL)
+    deep_worker = FailoverLLMClient(primary=OpenRouterLLMClient(), secondary=fast_worker)
+    orchestrator = ReActOrchestrator(
+        hybrid_rag=hybrid_rag,
+        worker=deep_worker,
+        memory=memory,
+        fast_worker=fast_worker,
+    )
+    logger.info("[Main] ConversationMemory + ReActOrchestrator đã sẵn sàng.")
     return memory, orchestrator
 
 
-# ==============================================================================
-#  Coordinator - Diem noi giua Router va Orchestrator
-# ==============================================================================
-# RequestCoordinator duoc tach ra thanh src/core/coordinator.py (Sprint 1).
-# main.py chi tao instance va truyen vao SpotlightWindow qua functools.partial.
-# process_user_input() ben duoi chi giu lai de backward-compat voi bat ky caller cu.
-
-from typing import Any
-
 def process_user_input(
     user_input: Any,
-    memory,
-    orchestrator,
-    consolidator=None,
-):
-    """
-    Backward-compatible wrapper. Goi RequestCoordinator.process() ben trong.
-    Sprint 2: Se xoa ham nay khi tat ca caller da switch sang Coordinator.
-    """
+    memory: Any,
+    orchestrator: Any,
+    consolidator: Any = None,
+) -> Generator[str, None, None]:
+    """Backward-compatible wrapper gọi RequestCoordinator.process()."""
     from src.core.coordinator import RequestCoordinator
+
     coordinator = RequestCoordinator(
         orchestrator=orchestrator,
         memory=memory,
@@ -152,253 +130,262 @@ def process_user_input(
     yield from coordinator.process(user_input)
 
 
-# ==============================================================================
-#  Don dep tai nguyen (Graceful Shutdown)
-# ==============================================================================
+def _build_research_services(
+    rag: Any, memory_store: Any, fast_worker: Any, deep_worker: Any
+) -> tuple[Any, Any, Any]:
+    """Khởi tạo DocumentIngestionService, CrossPaperService và CoAnalystService."""
+    from src.core.claim_extractor import ScientificClaimExtractor
+    from src.core.concept_hub import ConceptHub
+    from src.services.co_analyst import CoAnalystService
+    from src.services.cross_paper import CrossPaperService
+    from src.services.document_ingestion_service import DocumentIngestionService
+    from src.services.obsidian_note_writer import ObsidianNoteWriter
 
-def _cleanup_components(components: dict):
-    """Don dep tai nguyen tap trung. Goi tu ca SIGTERM va finally block."""
-    # [BUG-11 FIX] Dung hotkey hook truoc tien de giai phong keyboard.wait() blocking
+    embed_fn = getattr(getattr(rag, "qdrant", None), "embed_text", None)
+    hub = ConceptHub(embed_func=embed_fn, store=memory_store)
+    extractor = ScientificClaimExtractor(llm_client=fast_worker, concept_hub=hub)
+    ingestion_svc = DocumentIngestionService(
+        hybrid_rag=rag,
+        memory_store=memory_store,
+        llm_client=fast_worker,
+        vault_path=VAULT_PATH,
+        concept_hub=hub,
+        claim_extractor=extractor,
+        note_writer=ObsidianNoteWriter(VAULT_PATH),
+    )
+    cross_paper = CrossPaperService(vault_path=VAULT_PATH)
+    co_analyst = CoAnalystService(hybrid_rag=rag, llm_client=deep_worker, memory_store=memory_store)
+    return ingestion_svc, cross_paper, co_analyst
+
+
+def _build_ai_stack(rag: Any, components: Dict[str, Any]) -> Optional[Callable]:
+    """Lắp ráp DI cho Store, ProfileSync, Orchestrator, ResearchServices & Coordinator."""
+    from src.core.conversation_memory import ConversationMemory
+    from src.core.coordinator import RequestCoordinator
+    from src.core.orchestrator import ReActOrchestrator
+    from src.core.tool_registry import ToolRegistry
+    from src.db.memory_store import SQLiteMemoryStore
+    from src.infrastructure.llm.failover_client import FailoverLLMClient
+    from src.infrastructure.llm.gemini_client import GeminiLLMClient
+    from src.infrastructure.llm.openrouter_client import OpenRouterLLMClient
+    from src.services.memory_consolidator import MemoryConsolidator
+    from src.services.profile_sync import ProfileSyncService
+
+    memory_store = SQLiteMemoryStore()
+    components["memory_store"] = memory_store
+    if hasattr(rag, "set_memory_store"):
+        rag.set_memory_store(memory_store)
+
+    profile_path = os.path.join(VAULT_PATH, "00_Cognitive_Profile", "User_Profile.md")
+    profile_sync = ProfileSyncService(store=memory_store, profile_path=profile_path)
+    try:
+        profile_sync.sync()
+    except Exception as exc:
+        logger.warning("[Main] ProfileSync lần đầu bị lỗi (bỏ qua an toàn): %s", exc)
+    components["profile_sync"] = profile_sync
+
+    memory = ConversationMemory()
+    fast_worker = GeminiLLMClient(model=FAST_LLM_MODEL)
+    deep_worker = FailoverLLMClient(primary=OpenRouterLLMClient(), secondary=fast_worker)
+    orchestrator = ReActOrchestrator(
+        hybrid_rag=rag, worker=deep_worker, memory=memory, fast_worker=fast_worker, memory_store=memory_store
+    )
+    consolidator = MemoryConsolidator(
+        memory=memory, memory_store=memory_store, gemini_api_key=GEMINI_API_KEY, profile_sync=profile_sync
+    )
+    consolidator.start_scheduler()
+    ingestion_svc, cross_paper, co_analyst = _build_research_services(
+        rag, memory_store, fast_worker, deep_worker
+    )
+    coordinator = RequestCoordinator(
+        orchestrator=orchestrator,
+        memory=memory,
+        consolidator=consolidator,
+        tool_registry=ToolRegistry(),
+        co_analyst=co_analyst,
+        profile_sync=profile_sync,
+        memory_store=memory_store,
+        cross_paper=cross_paper,
+        hybrid_rag=rag,
+    )
+    components.update(
+        {
+            "memory": memory,
+            "fast_worker": fast_worker,
+            "orchestrator": orchestrator,
+            "consolidator": consolidator,
+            "ingestion_service": ingestion_svc,
+            "coordinator": coordinator,
+        }
+    )
+    return coordinator.process
+
+
+def _cleanup_components(components: Dict[str, Any]) -> None:
+    """Dọn dẹp tài nguyên tập trung từ SIGTERM hoặc khối finally."""
     if components.get("hotkey_thread"):
         try:
             components["hotkey_thread"].stop_listening()
             if not components["hotkey_thread"].wait(3000):
                 components["hotkey_thread"].terminate()
-        except Exception as e:
-            logger.debug("[Cleanup] hotkey_thread: %s", e)
+        except Exception as exc:
+            logger.debug("[Cleanup] hotkey_thread: %s", exc)
 
-    # Don Worker Threads cua UI truoc
-    if components.get("window"):
-        try:
-            components["window"].cleanup()
-        except Exception as e:
-            logger.debug("[Cleanup] window: %s", e)
-
-    if components.get("watcher"):
-        try:
-            components["watcher"].stop()
-        except Exception as e:
-            logger.debug("[Cleanup] watcher: %s", e)
-
-    if components.get("orchestrator"):
-        try:
-            components["orchestrator"].close()
-        except Exception as e:
-            logger.debug("[Cleanup] orchestrator: %s", e)
-
-    if components.get("rag"):
-        try:
-            components["rag"].close()
-        except Exception as e:
-            logger.debug("[Cleanup] rag: %s", e)
-
-    if components.get("memory_store"):
-        try:
-            components["memory_store"].close()
-        except Exception as e:
-            logger.debug("[Cleanup] memory_store: %s", e)
-
-    if components.get("consolidator"):
-        try:
-            components["consolidator"].stop_scheduler()
-        except Exception as e:
-            logger.debug("[Cleanup] consolidator: %s", e)
+    for key, method in (
+        ("window", "cleanup"),
+        ("watcher", "stop"),
+        ("orchestrator", "close"),
+        ("rag", "close"),
+        ("memory_store", "close"),
+        ("consolidator", "stop_scheduler"),
+    ):
+        obj = components.get(key)
+        if obj is not None and hasattr(obj, method):
+            try:
+                getattr(obj, method)()
+            except Exception as exc:
+                logger.debug("[Cleanup] %s: %s", key, exc)
 
     gc.collect()
-    logger.info("[Main] Da don sach tai nguyen.")
+    logger.info("[Main] Đã dọn sạch tài nguyên.")
 
 
-
-def create_shutdown_handler(components: dict):
-    """Tao ham xu ly tin hieu SIGTERM de don dep tai nguyen."""
-    def shutdown(signum, frame):
-        logger.info("[Main] Nhan tin hieu dung. Dang don dep...")
+def create_shutdown_handler(components: Dict[str, Any]) -> Callable[[int, Any], None]:
+    """Tạo hàm xử lý tín hiệu SIGTERM/SIGINT để dọn dẹp tài nguyên an toàn."""
+    def shutdown(signum: int, frame: Any) -> None:
+        logger.info("[Main] Nhận tín hiệu dừng (%s). Đang dọn dẹp...", signum)
         _cleanup_components(components)
-        logger.info("[Main] He thong da dung an toan. Tam biet!")
         sys.exit(0)
+
     return shutdown
 
 
-# ==============================================================================
-#  MAIN - Entry Point tich hop PyQt6 (Giai doan 4)
-# ==============================================================================
+def _run_startup_maintenance(components: Dict[str, Any]) -> None:
+    """Chạy catchup consolidation và reconcile pending Neo4j sync ở nền (không chặn UI)."""
+    consolidator = components.get("consolidator")
+    if consolidator is not None:
+        try:
+            consolidator.check_and_catchup()
+        except Exception as exc:
+            logger.warning("[StartupMaintenance] check_and_catchup lỗi: %s", exc)
+    rag = components.get("rag")
+    if rag is not None and hasattr(rag, "reconcile_pending_graph_sync"):
+        try:
+            rag.reconcile_pending_graph_sync()
+        except Exception as exc:
+            logger.warning("[StartupMaintenance] reconcile_pending_graph_sync lỗi: %s", exc)
 
-def main():
-    logger.info("=" * 60)
-    logger.info("  Digital Scholar - Agent V5.0")
-    logger.info("  Voice: GeminiSTT (Cloud API) | TTS: edge-tts | UI: PyQt6 Spotlight")
-    logger.info("=" * 60)
 
-    components = {}
+def _schedule_background_maintenance(components: Dict[str, Any]) -> None:
+    t = threading.Thread(
+        target=_run_startup_maintenance,
+        args=(components,),
+        name="StartupMaintenance",
+        daemon=True,
+    )
+    components["maintenance_thread"] = t
+    t.start()
 
-    # -- Buoc 1: Khoi tao Database --
-    logger.info("[Main] [1/4] Dang ket noi Database...")
-    rag = init_database()   # [BUG-12 FIX] Tra ve HybridRAG truc tiep, khong con tuple
+
+def _run_qt_cockpit(components: Dict[str, Any], process_fn: Optional[Callable]) -> int:
+    """Khởi chạy PyQt6 Spotlight HUD, System Tray, Hotkeys và Event Loop."""
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QApplication
+    from src.core.semantic_interceptor import SemanticInterceptor
+    from src.infrastructure.tts import create_tts_provider
+    from src.ui.spotlight import GlobalHotkeyWorker, SpotlightWindow
+    from src.ui.tray import setup_system_tray
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    app.setApplicationName("Digital Scholar")
+
+    rag = components.get("rag")
+    embed_func = rag.qdrant.embed_text if rag is not None else (lambda _text: [0.0] * 768)
+    interceptor = SemanticInterceptor(
+        embed_func=embed_func,
+        memory_store=components.get("memory_store"),
+    )
+    window = SpotlightWindow(
+        process_fn=process_fn,
+        intercept_fn=interceptor.intercept_fast,
+        intercept_semantic_fn=interceptor.intercept_semantic,
+        tts_provider=create_tts_provider(),
+    )
+    components["window"] = window
+    components["tray"] = setup_system_tray(app, window)
+
+    hotkey_thread = GlobalHotkeyWorker(parent=app)
+    hotkey_thread.sig_toggle.connect(window.toggle_visibility)
+    hotkey_thread.sig_voice.connect(window.toggle_voice_recording)
+    hotkey_thread.sig_ptt_start.connect(window._on_ptt_start)
+    hotkey_thread.sig_ptt_stop.connect(window._on_ptt_stop)
+    hotkey_thread.start()
+    components["hotkey_thread"] = hotkey_thread
+
+    QTimer.singleShot(2000, lambda: _schedule_background_maintenance(components))
+
+    sig_timer = QTimer()
+    sig_timer.timeout.connect(lambda: None)
+    sig_timer.start(500)
+    logger.info("[Main] Digital Scholar V7.0-RC sẵn sàng (Ctrl+Space: HUD | Alt+V: Voice).")
+    return app.exec()
+
+
+def _safe_sync_profile(components: Dict[str, Any]) -> None:
+    profile_sync = components.get("profile_sync")
+    if profile_sync is None:
+        return
+    try:
+        profile_sync.sync()
+    except Exception as exc:
+        logger.warning("[Main] Lỗi đồng bộ User_Profile.md: %s", exc)
+
+
+def main() -> None:
+    """Điểm khởi chạy chính của Digital Scholar."""
+    logger.info("[Main] Khởi động Digital Scholar V7.0-RC...")
+    components: Dict[str, Any] = {}
+    rag = init_database()
     components["rag"] = rag
 
-    # -- Buoc 2: Khoi dong InboxWatcher --
-    logger.info("[Main] [2/4] Dang khoi dong InboxWatcher...")
-    # [B9-FIX] Chi khoi dong watcher neu rag khong phai None
+    process_fn: Optional[Callable] = None
     if rag is not None:
         try:
-            watcher = init_watcher(rag)
-            components["watcher"] = watcher
-        except Exception as e:
-            logger.error(f"[Main] Loi khoi dong Watcher: {e}")
-    else:
-        logger.warning("[Main] Bo qua InboxWatcher vi Database khong san sang.")
-
-    # -- Buoc 3: Khoi tao Core AI --
-    logger.info("[Main] [3/4] Dang khoi tao Core AI...")
-    memory = orchestrator = None
-    # [B9-FIX] Chi khoi tao Core AI neu rag khong phai None
-    if rag is not None:
+            process_fn = _build_ai_stack(rag, components)
+        except Exception as exc:
+            logger.error("[Main] Lỗi khởi tạo Core AI Stack: %s", exc, exc_info=True)
         try:
-            memory, orchestrator = init_core_ai(rag)
-            components["memory"]       = memory
-            components["orchestrator"] = orchestrator
-            
-            # Khoi tao MemoryConsolidator
-            from src.services.memory_consolidator import MemoryConsolidator
-            from src.shared.config import GEMINI_API_KEY
-            from src.db.memory_store import SQLiteMemoryStore
-
-            # Tao SQLiteMemoryStore (luu tai AppData/Local/DigitalScholar/memory.db)
-            memory_store = SQLiteMemoryStore()
-            components["memory_store"] = memory_store
-
-            # Khoi tao MemoryConsolidator voi IMemoryStore thay vi vault_path
-            consolidator = MemoryConsolidator(
-                memory=memory,
-                memory_store=memory_store,
-                gemini_api_key=GEMINI_API_KEY,
+            profile_path = os.path.join(VAULT_PATH, "00_Cognitive_Profile", "User_Profile.md")
+            ingestion_svc = components.get("ingestion_service")
+            components["watcher"] = init_watcher(
+                rag,
+                llm_client=components.get("fast_worker"),
+                profile_path=profile_path,
+                on_profile_changed=functools.partial(_safe_sync_profile, components),
+                on_document_ingested=ingestion_svc.ingest_parsed_document if ingestion_svc else None,
             )
-            components["consolidator"] = consolidator
-            consolidator.start_scheduler()
-            
-        except Exception as e:
-            logger.error(f"[Main] Loi khoi tao Core AI / Consolidator: {e}")
+        except Exception as exc:
+            logger.error("[Main] Lỗi khởi động InboxWatcher: %s", exc)
     else:
-        logger.warning("[Main] Bo qua Core AI vi Database khong san sang.")
+        logger.warning("[Main] Bỏ qua Core AI & InboxWatcher vì Database không sẵn sàng.")
 
-    # Dang ky SIGTERM va SIGINT (Ctrl+C) handler
     shutdown_handler = create_shutdown_handler(components)
     signal.signal(signal.SIGTERM, shutdown_handler)
     signal.signal(signal.SIGINT, shutdown_handler)
 
-    # -- Buoc 4: Khoi chay Spotlight UI (PyQt6) --
-    logger.info("[Main] [4/4] Dang khoi tao Spotlight UI (PyQt6)...")
     exit_code = 0
-
     try:
-        from PyQt6.QtWidgets import QApplication
-        from src.ui.spotlight import SpotlightWindow, GlobalHotkeyWorker
-        from src.ui.tray import setup_system_tray
-        from src.core.semantic_interceptor import SemanticInterceptor
-        # Tao Qt Application
-        # setQuitOnLastWindowClosed(False): app song khi cua so dong (chay ngam qua tray)
-        app = QApplication(sys.argv)
-        app.setQuitOnLastWindowClosed(False)
-        app.setApplicationName("Digital Scholar")
-
-        # [VOICE] GeminiSTT duoc khoi tao lazy (lan dau tien ghi am moi load)
-        # Khong con subprocess Whisper Server nao duoc khoi dong o day
-        logger.info("[Main] Voice Engine: GeminiSTT (Gemini Cloud API) san sang theo Lazy Init.")
-
-        # Dong goi process_fn de Spotlight goi khong can biet tham so
-        if memory is not None and orchestrator is not None:
-            process_fn = functools.partial(
-                process_user_input,
-                memory=memory,
-                orchestrator=orchestrator,
-                consolidator=components.get("consolidator"),
-            )
-            logger.info("[Main] Core AI san sang phuc vu cau hoi.")
-        else:
-            logger.warning("[Main] Core AI chua san sang (kiem tra API Keys trong .env).")
-            process_fn = None
-
-        # Khoi tao SemanticInterceptor, tai su dung model e5-base tu Qdrant
-        if rag is not None:
-            embed_func = rag.qdrant.embed_text
-        else:
-            # Fallback chong loi khi khong co database
-            embed_func = lambda x: [0.0] * 768
-            
-        # SemanticInterceptor nhan memory_store (IMemoryStore) de luu ghi chu nhanh
-        memory_store = components.get("memory_store")
-        semantic_interceptor = SemanticInterceptor(
-            embed_func=embed_func,
-            memory_store=memory_store,
-        )
-
-        # intercept_fn: bo vault_path partial (khong con dung)
-        intercept_fn = semantic_interceptor.intercept
-
-        # Tao cua so Spotlight (khong con truyen vault_path cho memory, chi cho watchdog)
-        window = SpotlightWindow(
-            process_fn=process_fn,
-            intercept_fn=intercept_fn,
-        )
-        components["window"] = window   # Luu de cleanup() goi khi SIGTERM
-
-        # Thiet lap System Tray Icon
-        tray = setup_system_tray(app, window)
-        components["tray"] = tray
-
-        # Khoi dong Global Hotkey Worker (Ctrl+Space)
-        # LUU Y: Can quyen Administrator tren Windows de hook toan cuc
-        hotkey_thread = GlobalHotkeyWorker(parent=app)
-        hotkey_thread.sig_toggle.connect(window.toggle_visibility)
-        hotkey_thread.sig_voice.connect(window.toggle_voice_recording)  # VAD mode
-        hotkey_thread.sig_ptt_start.connect(window._on_ptt_start)       # [S2-PTT]
-        hotkey_thread.sig_ptt_stop.connect(window._on_ptt_stop)         # [S2-PTT]
-        hotkey_thread.start()
-        components["hotkey_thread"] = hotkey_thread
-
-        # Thong bao san sang
-        logger.info("=" * 60)
-        logger.info("  Digital Scholar dang chay ngam.")
-        logger.info(f"  Inbox: {os.path.join(VAULT_PATH, '01_Inbox')}")
-        logger.info("  Core AI: " + ("SAN SANG" if process_fn else "CHUA CO API KEY"))
-        logger.info("  Phim tat: Ctrl+Space de bat/tat Spotlight.")
-        logger.info("  Phim tat: Ctrl+Shift+Space de bat/tat thu am (Voice Mode).")
-        logger.info("  Click phai System Tray -> Thoat de dung han.")
-        logger.info("=" * 60)
-
-        # [B24-FIX] check_and_catchup() goi Gemini API dong bo -> lam cham boot
-        # -> Dua vao QTimer.singleShot(2000) de chay sau khi UI da san sang
-        consolidator = components.get("consolidator")
-        if consolidator:
-            from PyQt6.QtCore import QTimer
-            QTimer.singleShot(2000, lambda: consolidator.check_and_catchup())
-
-        # [FIX] QTimer dummy de PyQt6 nhuong CPU cho Python bat tin hieu Ctrl+C tu terminal
-        from PyQt6.QtCore import QTimer
-        dummy_timer = QTimer()
-        dummy_timer.timeout.connect(lambda: None)
-        dummy_timer.start(500)
-
-        # Chay Qt Event Loop (thay the while True: time.sleep(1) cua Giai doan 3)
-        exit_code = app.exec()
-
-    except ImportError as e:
-        # PyQt6 chua cai -> fallback daemon loop khong co UI
-        logger.error(f"[Main] PyQt6 chua cai: {e}")
-        logger.warning("[Main] Fallback: chay daemon khong co UI.")
-        logger.info("  Inbox: " + os.path.join(VAULT_PATH, "01_Inbox"))
-        logger.info("  Core AI: " + ("SAN SANG" if orchestrator else "CHUA CO API KEY"))
-        logger.info("  Nhan Ctrl+C de dung he thong.")
+        exit_code = _run_qt_cockpit(components, process_fn)
+    except ImportError as exc:
+        logger.error("[Main] PyQt6 chưa cài đặt (%s). Chạy daemon nền...", exc)
         try:
-            import threading
             threading.Event().wait()
         except KeyboardInterrupt:
-            pass
-
-    except Exception as e:
-        logger.error(f"[Main] Loi khoi tao UI: {e}")
+            logger.info("[Main] Dừng daemon theo Ctrl+C.")
+    except Exception as exc:
+        logger.error("[Main] Lỗi khởi tạo UI: %s", exc, exc_info=True)
         exit_code = 1
-
     finally:
         _cleanup_components(components)
 
