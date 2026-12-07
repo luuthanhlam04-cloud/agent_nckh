@@ -1,0 +1,42 @@
+[
+  {
+    "prompt": "Tách bớt class SpotlightWindow trong spotlight.py để hết cảnh báo GodFile và giữ nguyên luồng chạy",
+    "expected_skills": ["scholar-safe-refactor", "scholar-pyqt-threading"]
+  },
+  {
+    "prompt": "Thiết kế interface ITTSProvider mới và viết ADR-015 cho kiến trúc Digital Scholar",
+    "expected_skills": ["scholar-architect", "scholar-voice-stack"]
+  },
+  {
+    "prompt": "Lột xác giao diện Spotlight HUD theo kiểu Visual Novel Mahiru lộng lẫy, bỏ hết icon AI",
+    "expected_skills": ["scholar-anime-ui"]
+  },
+  {
+    "prompt": "Sửa lỗi RuntimeError wrapped C++ object deleted khi nhấn Alt+V liên tục trong lúc TTS đang đọc",
+    "expected_skills": ["scholar-pyqt-threading", "scholar-debug-verify"]
+  },
+  {
+    "prompt": "Benchmark VieNeu-TTS v3 Turbo ONNX FP32 trên Core Ultra 7 155H và tạo voice_pack.json",
+    "expected_skills": ["scholar-voice-stack"]
+  },
+  {
+    "prompt": "Kiểm tra đồng bộ Dual-Write giữa Qdrant và Neo4j rồi nâng cấp parser kế thừa M5/M6/M7 sang ScientificClaim",
+    "expected_skills": ["scholar-rag-graph"]
+  },
+  {
+    "prompt": "Xây cơ chế lưu phong cách tư duy của tôi có thể sửa xóa tay trên Obsidian đồng bộ SQLite và auto chọn tool theo logic",
+    "expected_skills": ["scholar-cognitive-memory"]
+  },
+  {
+    "prompt": "Kiểm tra agent.log xem vì sao hàm export docx bị lỗi rồi xác minh trước khi commit",
+    "expected_skills": ["scholar-debug-verify", "scholar-rag-graph"]
+  },
+  {
+    "prompt": "Audit lại toàn bộ bộ skill xem có bị lệch với codebase sau khi thêm interface ITTSProvider không",
+    "expected_skills": ["scholar-skill-maintainer"]
+  },
+  {
+    "prompt": "Tách toàn bộ thay đổi V7.0-RC thành các commit nguyên tử tiếng Việt rồi kiểm tra sạch lỗi trước khi push",
+    "expected_skills": ["atomic-commit-vn", "scholar-debug-verify"]
+  }
+]
