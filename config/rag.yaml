@@ -1,4 +1,4 @@
-# Digital Scholar - RAG Configuration
+# Digital Scholar - RAG, Claim Graph & Co-Analyst Configuration
 
 dev_mode: true
 
@@ -17,4 +17,24 @@ retrieval:
 
 context:
   max_chunk_tokens: 20000
-  prompt_version: v1
+  prompt_version: v2
+
+parse_gate:
+  min_clean_ratio: 0.90
+  require_sections: true
+  header_footer_repeat_ratio: 0.60
+
+claims:
+  batch_size: 5
+  fuzzy_min: 0.92
+  m5_min_score: 1
+  extractor_version: "m6-v1"
+
+concept_hub:
+  link_min: 0.90
+  emergent_max: 0.78
+
+co_analyst:
+  max_tokens: 8000
+  local_ratio: 0.60
+  global_ratio: 0.40

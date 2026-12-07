@@ -1,12 +1,13 @@
+"""
+src/core/interfaces.py — Domain Ports (ABCs) cho kiến trúc Ports & Adapters.
+"""
 from abc import ABC, abstractmethod
-from typing import Generator, List, Dict, Any, Optional
+from typing import Any, Dict, Generator, List, Optional
 
 
 class IKnowledgeStore(ABC):
-    """
-    Interface cho vector/graph knowledge stores.
-    Implementations: QdrantManager, Neo4jManager.
-    """
+    """Interface cho vector/graph knowledge stores."""
+
     @abstractmethod
     def search(self, query: str, top_k: int) -> List[Dict[str, Any]]:
         pass
@@ -21,9 +22,8 @@ class IKnowledgeStore(ABC):
 
 
 class IEmbedding(ABC):
-    """
-    Interface cho các mô hình nhúng (Embedding Models).
-    """
+    """Interface cho các mô hình nhúng (Embedding Models)."""
+
     @property
     @abstractmethod
     def dimension(self) -> int:
@@ -41,7 +41,7 @@ class IEmbedding(ABC):
     @abstractmethod
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         pass
-        
+
     @abstractmethod
     def warmup(self) -> None:
         """Khởi động model/session để không bị tính vào latency."""
@@ -49,34 +49,29 @@ class IEmbedding(ABC):
 
 
 class IRetriever(ABC):
-    """
-    Interface cho các bộ máy truy xuất (Retrievers).
-    """
+    """Interface cho retrieval strategies (HybridRAGRetriever, NCKHRetriever)."""
+
     @abstractmethod
-    def retrieve(self, query: str, top_k: int) -> List[Dict[str, Any]]:
+    def retrieve(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
         pass
 
 
 class ILLMClient(ABC):
-    """
-    Interface cho LLM providers.
-    Implementations: GeminiLLMClient, OpenRouterLLMClient.
-    """
+    """Interface cho LLM providers (GeminiLLMClient, OpenRouterLLMClient, Failover)."""
+
     @abstractmethod
     def generate(
         self,
         system_prompt: str,
         user_prompt: str,
-        **kwargs
+        **kwargs: Any,
     ) -> Generator[str, None, None]:
         pass
 
 
 class IParser(ABC):
-    """
-    Interface cho document parsers.
-    Implementations: PDFParser, PPTXParser.
-    """
+    """Interface cho document parsers (PDFParser, PPTXParser, FormatCascade)."""
+
     @abstractmethod
     def parse(self, file_path: str) -> List[Dict[str, Any]]:
         pass
@@ -86,117 +81,117 @@ class IParser(ABC):
         pass
 
 
-class IRetriever(ABC):
-    """
-    Interface cho retrieval strategies.
-    Implementations: HybridRAGRetriever, NCKHRetriever.
-    """
-    @abstractmethod
-    def retrieve(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
-        pass
-
-
 class IReranker(ABC):
-    """
-    Interface cho các mô hình Reranker (VD: Voyage, Gemini, CrossEncoder).
-    """
+    """Interface cho các mô hình Reranker (Voyage, Gemini, CrossEncoder)."""
+
     @abstractmethod
-    def rerank(self, query: str, chunks: List[Dict[str, Any]], top_k: int) -> List[Dict[str, Any]]:
-        """Trả về list chunks đã được sort lại theo relevance, có thêm trường 'rerank_score'."""
+    def rerank(
+        self, query: str, chunks: List[Dict[str, Any]], top_k: int
+    ) -> List[Dict[str, Any]]:
+        """Trả về list chunks đã sort lại theo relevance."""
         pass
 
     @abstractmethod
     def warmup(self) -> None:
-        """Khởi động Reranker (Ví dụ: Ping API)"""
+        """Khởi động Reranker."""
         pass
 
 
 class IMemoryStore(ABC):
-    """
-    Interface cho memory persistence layer.
-    Implementations: SQLiteMemoryStore.
-    Future: JsonMemoryStore, PostgresMemoryStore, DuckDBMemoryStore.
-
-    Tuân thủ DIP: MemoryConsolidator và SemanticInterceptor
-    phụ thuộc vào interface này, không phụ thuộc vào SQLite cụ thể.
-    """
+    """Interface cho memory persistence layer (SQLiteMemoryStore, v.v.)."""
 
     @abstractmethod
     def save_daily_summary(self, date_str: str, content: str) -> None:
-        """Lưu/cập nhật bản tóm tắt ngày (INSERT OR REPLACE by date)."""
         pass
 
     @abstractmethod
     def save_quick_note(self, content: str) -> None:
-        """Lưu ghi chú nhanh từ lệnh người dùng (MEMORY_SAVE intent)."""
         pass
 
     @abstractmethod
     def save_memory(self, memory_type: str, content: str) -> None:
-        """
-        Lưu một memory entry vào bảng memories.
-        memory_type: 'fact', 'concept', 'preference', v.v.
-        Dự phòng cho semantic memory sau này (embedding optional).
-        """
         pass
 
     @abstractmethod
     def get_recent_summaries(self, n: int = 7) -> List[Dict[str, Any]]:
-        """Lấy n bản tóm tắt gần nhất (cho context injection)."""
         pass
 
     @abstractmethod
     def get_recent_notes(self, n: int = 20) -> List[Dict[str, Any]]:
-        """Lấy n ghi chú nhanh gần nhất."""
         pass
 
     @abstractmethod
-    def log_retrieval(self, query: str, config_meta: Dict[str, Any], chunks: List[Dict[str, Any]], latency_ms: float) -> None:
-        """Lưu log retrieval vào cơ sở dữ liệu."""
+    def log_retrieval(
+        self,
+        query: str,
+        config_meta: Dict[str, Any],
+        chunks: List[Dict[str, Any]],
+        latency_ms: float,
+    ) -> None:
         pass
+
+    def upsert_trait(self, trait: Any) -> Any:
+        """Thêm hoặc cập nhật một CognitiveTrait."""
+        raise NotImplementedError
+
+    def get_traits(self, status: Optional[str] = None) -> List[Any]:
+        """Lấy danh sách CognitiveTrait theo trạng thái."""
+        return []
+
+    def mark_tombstone(self, memory_id: str) -> bool:
+        """Xóa mềm một CognitiveTrait sang trạng thái tombstone."""
+        raise NotImplementedError
+
+    def promote_pending_trait(self, memory_id: str, statement: Optional[str] = None) -> bool:
+        """Thăng cấp một trait từ pending_review lên active/manual."""
+        raise NotImplementedError
 
     @abstractmethod
     def close(self) -> None:
-        """Đóng kết nối database an toàn."""
         pass
 
 
 class ISTTProvider(ABC):
-    """
-    Interface cho Speech-to-Text providers.
-    Implementations: GeminiLiveSTT, GeminiSTT (batch fallback).
-    Future: WhisperSTT, AzureSTT.
-
-    Thiết kế streaming-first:
-      start()          → khởi tạo session/stream
-      push(chunk)      → gửi audio chunk liên tục
-      stop()           → kết thúc stream, flush
-      get_transcript() → lấy kết quả cuối cùng
-
-    Lưu ý: Các implementation batch (GeminiSTT cũ) có thể
-    buffer toàn bộ audio trong push() rồi gửi 1 lần khi stop().
-    Interface đảm bảo khả năng thay thế linh hoạt.
-    """
+    """Interface cho Speech-to-Text providers (GeminiLiveSTT, GeminiSTT)."""
 
     @abstractmethod
     def start(self) -> None:
-        """Khởi tạo session ghi âm / kết nối stream."""
         pass
 
     @abstractmethod
     def push(self, chunk: bytes) -> None:
-        """Gửi một audio chunk (PCM16, mono, 16kHz) vào stream."""
         pass
 
     @abstractmethod
     def stop(self) -> None:
-        """Kết thúc stream, flush buffer."""
         pass
 
     @abstractmethod
     def get_transcript(self) -> str:
-        """
-        Trả về kết quả transcript cuối cùng.
-        Gọi sau stop(). Blocking nếu cần đợi API phản hồi.
-        """
+        pass
+
+
+class ITTSProvider(ABC):
+    """Interface cho Text-to-Speech providers (EdgeTTSProvider, VieNeuONNXTTSProvider)."""
+
+    @property
+    @abstractmethod
+    def provider_name(self) -> str:
+        pass
+
+    @abstractmethod
+    def is_available(self) -> bool:
+        """Kiểm tra provider đã sẵn sàng tổng hợp âm thanh chưa."""
+        pass
+
+    @abstractmethod
+    def synthesize(
+        self,
+        text: str,
+        output_path: Optional[str] = None,
+        voice: Optional[str] = None,
+        rate: Optional[str] = None,
+        pitch: Optional[str] = None,
+    ) -> Optional[str]:
+        """Tổng hợp văn bản thành file âm thanh và trả về đường dẫn."""
         pass

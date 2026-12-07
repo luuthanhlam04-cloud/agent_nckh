@@ -41,3 +41,12 @@ ARCHITECTURE_RULES.md
 # Temp dirs
 test_qdrant/
 temp/
+
+# OAuth credentials & SQLite runtime artifacts
+token.json
+credentials.json
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+qdrant_staging/
