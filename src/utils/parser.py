@@ -1,66 +1,82 @@
 """
-parser.py - Tầng Bóc tách Tài liệu Học thuật (Document Parsing Layer)
-======================================================================
-Hỗ trợ:
-  - PDFParser  : Sử dụng PyMuPDF (fitz) bóc văn bản -> Markdown theo cấp đoạn văn.
-  - PPTXParser : Trích xuất text từ shapes, sau đó gửi lên Gemini Flash để làm sạch
-                 và cấu trúc hóa nội dung học thuật. Gài time.sleep(4) giữa mỗi slide
-                 để chống Rate Limit Google (15 req/phút).
-  - chunk_by_paragraph() : Chiến lược cắt chunk theo ranh giới ngữ nghĩa của đoạn văn.
-
-Thiết kế:
-  - Mỗi parser trả về list[dict] chuẩn, sẵn sàng đẩy vào QdrantManager.upsert_chunks().
-  - Chunk size và overlap có thể điều chỉnh qua hằng số cấu hình.
-  - Xử lý lỗi chi tiết: ghi log cảnh báo và bỏ qua slide lỗi thay vì crash.
-
-Ghi chú PPTXParser:
-  Hiện tại sử dụng chế độ Text+Gemini (trích xuất text từ shapes -> đẩy lên Gemini
-  để làm sạch và tóm tắt học thuật). Chế độ Vision Image thật sự (render slide
-  thành PNG bằng win32com) là nâng cấp tương lai — cần Microsoft Office cài sẵn.
+parser.py — Tầng Bóc tách Tài liệu Học thuật (PDF 2-col, PPTX, HTML, DOCX, TXT).
 """
-
-import os
-import time
 import logging
+import os
 import re
+import time
 import uuid
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-import fitz  # PyMuPDF
+import fitz
 import google.genai as genai
-from src.core.interfaces import IParser
-from pathlib import Path
 from google.genai import types as genai_types
 
-# python-pptx chỉ dùng để đọc slide text và (tương lai) xuất slide thành ảnh
+from src.core.interfaces import IParser
+from src.shared.config import GEMINI_API_KEY
+from src.shared.rag_config import get_rag_config
+from src.utils.format_cascade import (
+    _make_parent_child_chunks,
+    compute_document_version,
+    derive_paper_id,
+    evaluate_parse_quality,
+    extract_docx_sections,
+    extract_html_sections,
+    extract_txt_sections,
+    find_repeated_edge_lines,
+    normalize_section_role,
+    sort_pdf_blocks_column_aware,
+)
+from src.utils.text_normalize import deterministic_chunk_uuid
+
 try:
     from pptx import Presentation
+
     PPTX_AVAILABLE = True
 except ImportError:
     PPTX_AVAILABLE = False
     Presentation = None  # type: ignore
 
-# ─── Logging ──────────────────────────────────────────────────────────────────
-# [S4-FIX] Không gọi basicConfig ở đây — main.py đã cấu hình toàn cục với
-# FileHandler + StreamHandler. Gọi lại chỉ tạo duplicate handler.
 logger = logging.getLogger("Parser")
 
-# ─── Config (đọc từ env đã được load_dotenv() trong main.py) ──────────────────
-from src.shared.config import GEMINI_API_KEY
-
-# ─── Hằng số cấu hình Chunking ────────────────────────────────────────────────
-# [Sprint A] Giảm chunk size để vector đặc trưng hơn, tránh Semantic Dilution.
-# MAX 600 ≈ 150 từ = 1-2 đoạn văn → mỗi vector đại diện cho 1 ý cụ thể.
-MIN_CHUNK_CHARS = 80        # Không bỏ qua bullet point, định nghĩa ngắn quan trọng
-MAX_CHUNK_CHARS = 600       # Giới hạn ~150 từ để vector đặc trưng (giảm từ 2000)
-CHUNK_OVERLAP_CHARS = 150   # ~1 câu cuối để giữ ngữ cảnh ranh giới (giảm từ 400)
-PPTX_SLEEP_SECONDS = 4      # Ngủ giữa mỗi slide để tránh Rate Limit Google (15 req/phút)
+MIN_CHUNK_CHARS = 80
+MAX_CHUNK_CHARS = 600
+CHUNK_OVERLAP_CHARS = 150
+PPTX_SLEEP_SECONDS = 4
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  HELPER: Chunking theo ranh giới đoạn văn (Recursive + Heading-aware)
-# ══════════════════════════════════════════════════════════════════════════════
+def _build_chunk_dict(text: str, source: str, page: int, metadata: Optional[Dict], section_title: str) -> Dict[str, Any]:
+    return {
+        "text": text,
+        "source": source,
+        "page": page,
+        "metadata": {
+            **(metadata or {}),
+            "section_title": section_title,
+            "section_role": normalize_section_role(section_title),
+        },
+    }
+
+
+def _flush_or_overlap(
+    buffer: str, para: str, source: str, page: int, metadata: Optional[Dict], current_section: str, chunks: List[Dict[str, Any]]
+) -> str:
+    if len(buffer) + len(para) + 2 < MAX_CHUNK_CHARS:
+        return (buffer + "\n\n" + para).strip() if buffer else para
+    if len(buffer) < MIN_CHUNK_CHARS:
+        return (buffer + "\n\n" + para).strip() if buffer else para
+
+    chunks.append(_build_chunk_dict(buffer, source, page, metadata, current_section))
+    if len(buffer) > CHUNK_OVERLAP_CHARS:
+        overlap = buffer[-CHUNK_OVERLAP_CHARS:]
+        sp = overlap.find(" ")
+        if sp != -1 and sp < len(overlap) - 1:
+            overlap = overlap[sp + 1 :]
+        return (overlap + "\n\n" + para).strip()
+    return para
+
+
 def chunk_by_paragraph(
     text: str,
     source: str,
@@ -68,526 +84,264 @@ def chunk_by_paragraph(
     metadata: Optional[Dict] = None,
     section_title: str = "",
 ) -> List[Dict[str, Any]]:
-    """
-    [Sprint A] Cắt văn bản thành chunk nhỏ theo ranh giới ngữ nghĩa.
-    - Ưu tiên tách tại: heading markdown (# ## ###) → dòng trống → câu.
-    - Mỗi chunk mang metadata section_title để AI biết ngữ cảnh Section.
-
-    Args:
-        text         : Văn bản đầu vào.
-        source       : Tên file nguồn (lưu vào Qdrant payload).
-        page         : Số trang PDF.
-        metadata     : Thông tin bổ sung.
-        section_title: Tên Section hiện tại (Abstract, Method, Result...)
-
-    Returns:
-        Danh sách dict chunk chuẩn để đưa vào QdrantManager.
-    """
-    # Tách theo dòng trống ≥ 2 dòng, hoặc ngay trước heading Markdown (# ## ###)
-    # [Sprint A] Heading tạo ranh giới cứng → mỗi Section thành cụm chunk riêng
+    """Cắt văn bản thành chunk nhỏ theo ranh giới Heading Markdown (# ## ###) và đoạn văn."""
     paragraphs = re.split(r"\n{2,}|(?=^#{1,3}\s)", text, flags=re.MULTILINE)
-    chunks = []
+    chunks: List[Dict[str, Any]] = []
     buffer = ""
-    current_section = section_title  # Theo dõi Section hiện tại
+    current_section = section_title
 
     for para in paragraphs:
         para = para.strip()
         if not para:
             continue
-
-        # Nhận diện heading Markdown → flush buffer và cập nhật section_title
-        # [Sprint A] Heading = ranh giới cứng, không ghép vào chunk đang dở
-        heading_match = re.match(r'^(#{1,3})\s+(.+?)(?:\n|$)', para)
+        heading_match = re.match(r"^(#{1,3})\s+(.+?)(?:\n|$)", para)
         if heading_match:
-            # Flush buffer hiện tại trước khi bắt đầu Section mới
             if buffer and len(buffer) >= MIN_CHUNK_CHARS:
-                chunks.append({
-                    "text": buffer,
-                    "source": source,
-                    "page": page,
-                    "metadata": {**(metadata or {}), "section_title": current_section},
-                })
+                chunks.append(_build_chunk_dict(buffer, source, page, metadata, current_section))
             buffer = ""
             current_section = heading_match.group(2).strip()
-            # Bóc phần text còn lại (nếu có) nằm ngay dưới heading mà bị dính liền
-            para = para[heading_match.end():].strip()
+            para = para[heading_match.end() :].strip()
             if not para:
                 continue
+        buffer = _flush_or_overlap(buffer, para, source, page, metadata, current_section, chunks)
 
-        # Nếu buffer + đoạn hiện tại nằm trong giới hạn → ghép tiếp
-        if len(buffer) + len(para) + 2 < MAX_CHUNK_CHARS:
-            buffer = (buffer + "\n\n" + para).strip() if buffer else para
-        else:
-            # Buffer đầy → flush ra chunk
-            if len(buffer) >= MIN_CHUNK_CHARS:
-                chunks.append({
-                    "text": buffer,
-                    "source": source,
-                    "page": page,
-                    "metadata": {**(metadata or {}), "section_title": current_section},
-                })
-                # Overlap: giữ lại ~1 câu cuối để không mất ngữ cảnh ranh giới
-                if len(buffer) > CHUNK_OVERLAP_CHARS:
-                    overlap_text = buffer[-CHUNK_OVERLAP_CHARS:]
-                    # Cắt tại khoảng trắng gần nhất để không đứt ngang từ
-                    space_idx = overlap_text.find(' ')
-                    if space_idx != -1 and space_idx < len(overlap_text) - 1:
-                        overlap_text = overlap_text[space_idx + 1:]
-                    buffer = (overlap_text + "\n\n" + para).strip()
-                else:
-                    buffer = para
-            else:
-                # Buffer quá ngắn → ghép tiếp thay vì flush rác
-                buffer = (buffer + "\n\n" + para).strip() if buffer else para
-
-    # Flush phần còn lại
     if buffer and len(buffer) >= MIN_CHUNK_CHARS:
-        chunks.append({
-            "text": buffer,
-            "source": source,
-            "page": page,
-            "metadata": {**(metadata or {}), "section_title": current_section},
-        })
-
-    logger.info(
-        "[Parser] Chunking '%s' trang %d: %d chunks (section='%s')",
-        source, page, len(chunks), current_section or "unknown"
-    )
+        chunks.append(_build_chunk_dict(buffer, source, page, metadata, current_section))
     return chunks
 
 
-def _extract_blocks_with_headings(page: "fitz.Page", file_name: str) -> List[Dict]:
-    """
-    [Sprint A] Đọc trang PDF theo chế độ 'dict' để lấy thêm font metadata.
-    Phát hiện heading dựa vào font_size > median * 1.2 hoặc is_bold.
-    Trả về danh sách blocks có đánh dấu is_heading, text, và font_size.
-
-    Fallback an toàn: nếu get_text('dict') thất bại → dùng get_text('text') bình thường.
-    """
-    blocks_out = []
+def _extract_blocks_with_headings(page: "fitz.Page", file_name: str) -> List[Dict[str, Any]]:
+    """Đọc trang PDF theo bố cục cột & phát hiện heading."""
     try:
-        raw_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
-        all_sizes = []
-        # Thu thập tất cả font_size để tính median
-        for block in raw_dict.get("blocks", []):
-            if block.get("type") != 0:  # type=0 là text block
-                continue
-            for line in block.get("lines", []):
-                for span in line.get("spans", []):
-                    sz = span.get("size", 0)
-                    if sz > 0:
-                        all_sizes.append(sz)
-
-        if not all_sizes:
-            # Fallback: không có font info, dùng plain text
-            return [{"text": page.get_text("text"), "is_heading": False, "font_size": 0}]
-
-        # Median font size = ngưỡng phân biệt body text vs heading
-        all_sizes_sorted = sorted(all_sizes)
-        median_size = all_sizes_sorted[len(all_sizes_sorted) // 2]
-        heading_threshold = median_size * 1.2  # Dòng nào to hơn 120% median → heading
-
-        # Nhóm spans thành blocks văn bản, gắn cờ is_heading
-        for block in raw_dict.get("blocks", []):
-            if block.get("type") != 0:
-                continue
-            block_lines = []
-            block_sizes = []
-            for line in block.get("lines", []):
-                line_text = ""
-                line_size = 0
-                for span in line.get("spans", []):
-                    span_text = span.get("text", "").strip()
-                    if span_text:
-                        line_text += span_text + " "
-                        line_size = max(line_size, span.get("size", 0))
-                line_text = line_text.strip()
-                if len(line_text) > 5:  # Bỏ qua dòng quá ngắn (số trang...)
-                    block_lines.append(line_text)
-                    block_sizes.append(line_size)
-
-            if not block_lines:
-                continue
-
-            block_text = " ".join(block_lines)
-            avg_size = sum(block_sizes) / len(block_sizes) if block_sizes else 0
-            is_heading = avg_size >= heading_threshold and len(block_text) < 200
-
-            blocks_out.append({
-                "text": block_text,
-                "is_heading": is_heading,
-                "font_size": round(avg_size, 1),
-            })
-
+        return sort_pdf_blocks_column_aware(page)
     except Exception as e:
-        logger.warning("[PDFParser] Fallback plain text cho trang (dict mode lỗi): %s", e)
-        blocks_out = [{"text": page.get_text("text"), "is_heading": False, "font_size": 0}]
-
-    return blocks_out
+        logger.warning("[PDFParser] Fallback plain text cho '%s': %s", file_name, e)
+        return [{"text": page.get_text("text"), "is_heading": False, "font_size": 0.0}]
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  PDFParser - Bóc tách PDF bằng PyMuPDF
-# ══════════════════════════════════════════════════════════════════════════════
 class PDFParser(IParser):
-    """
-    Bóc tách tài liệu PDF thành các chunk văn bản chuẩn.
-    - Sử dụng PyMuPDF (fitz) đọc từng trang.
-    - Lọc các dòng rác (số trang, tiêu đề lặp, dòng quá ngắn).
-    - Kết xuất Markdown đơn giản (heading, paragraph) trước khi chunk.
-    """
+    """Bóc tách tài liệu PDF có sắp cột, lọc header/footer lặp và gắn Evidence metadata."""
 
     def supported_extensions(self) -> List[str]:
         return [".pdf"]
 
+    def _build_page_chunks(
+        self,
+        blocks: List[Dict[str, Any]],
+        edge_noise: set[str],
+        pdf_path: str,
+        page_num: int,
+        total_pages: int,
+        current_section: str,
+        paper_meta: Tuple[str, str],
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        page_lines: List[str] = []
+        for blk in blocks:
+            txt = (blk.get("text") or "").strip()
+            min_len = 3 if blk.get("is_heading") else 10
+            if not txt or len(txt) < min_len or txt in edge_noise:
+                continue
+            if blk.get("is_heading"):
+                page_lines.append(f"## {txt}")
+                current_section = txt
+            else:
+                page_lines.append(txt)
+
+        cleaned_text = "\n\n".join(page_lines)
+        if not cleaned_text or len(cleaned_text.strip()) < 50:
+            return [], current_section
+
+        paper_id, doc_ver = paper_meta
+        sec_role = normalize_section_role(current_section)
+        parent_id = deterministic_chunk_uuid(paper_id, "parent", sec_role, cleaned_text, page_num)
+        shared = {
+            "file_type": "pdf",
+            "total_pages": total_pages,
+            "paper_id": paper_id,
+            "document_version": doc_ver,
+            "doc_path": str(pdf_path),
+            "extraction_method": "pymupdf_bbox",
+        }
+        parent_chunk = _build_chunk_dict(
+            cleaned_text,
+            str(pdf_path),
+            page_num,
+            {**shared, "chunk_type": "parent", "chunk_id": parent_id},
+            current_section,
+        )
+        children = chunk_by_paragraph(
+            text=cleaned_text,
+            source=str(pdf_path),
+            page=page_num,
+            metadata={**shared, "chunk_type": "child", "parent_id": parent_id},
+            section_title=current_section,
+        )
+        return [parent_chunk, *children], current_section
+
     def parse(self, pdf_path: str) -> List[Dict[str, Any]]:
-        """
-        Bóc tách toàn bộ file PDF.
-
-        Args:
-            pdf_path: Đường dẫn tuyệt đối đến file PDF.
-
-        Returns:
-            Danh sách chunk chuẩn, sẵn sàng đưa vào Qdrant.
-        """
+        """Bóc tách toàn bộ file PDF với đọc 2 cột và cắt header/footer lặp."""
         file_name = Path(pdf_path).name
-        logger.info("[PDFParser] Bắt đầu bóc tách (Heading-aware): %s", file_name)
-
-        all_chunks = []
+        all_chunks: List[Dict[str, Any]] = []
         try:
             doc = fitz.open(pdf_path)
-            current_section = ""  # [Sprint A] Theo dõi Section xuyên suốt toàn tài liệu
-
-            for page_num, page in enumerate(doc, start=1):
-                # [Sprint A] Dùng dict mode để detect heading qua font_size
-                blocks = _extract_blocks_with_headings(page, file_name)
-
-                # Gộp các block thành văn bản, đánh dấu heading bằng prefix ##
-                page_lines = []
-                for block in blocks:
-                    text = block["text"].strip()
-                    if not text or len(text) < 10:
-                        continue
-                    if block["is_heading"]:
-                        # Prefix ## để chunk_by_paragraph nhận ra heading và flush
-                        page_lines.append(f"## {text}")
-                        current_section = text  # Cập nhật Section tracker
-                    else:
-                        page_lines.append(text)
-
-                cleaned_text = "\n\n".join(page_lines)
-                if not cleaned_text or len(cleaned_text.strip()) < 50:
-                    continue
-
-                # [Sprint B] Tạo Chunk Cha (Parent) đại diện cho toàn bộ trang/section
-                parent_id = str(uuid.uuid4())
-                parent_chunk = {
-                    "text": cleaned_text,
-                    "source": file_name,
-                    "page": page_num,
-                    "metadata": {
-                        "file_type": "pdf",
-                        "total_pages": len(doc),
-                        "section_title": current_section,
-                        "chunk_type": "parent",
-                        "chunk_id": parent_id
-                    }
-                }
-                all_chunks.append(parent_chunk)
-
-                # [Sprint B] Tạo Chunk Con (Child) và liên kết bằng parent_id
-                page_chunks = chunk_by_paragraph(
-                    text=cleaned_text,
-                    source=file_name,
-                    page=page_num,
-                    metadata={
-                        "file_type": "pdf", 
-                        "total_pages": len(doc),
-                        "chunk_type": "child",
-                        "parent_id": parent_id
-                    },
-                    section_title=current_section,
+            raw_pages = [_extract_blocks_with_headings(page, file_name) for page in doc]
+            edge_noise = find_repeated_edge_lines(
+                raw_pages, ratio=get_rag_config().parse_gate.header_footer_repeat_ratio
+            )
+            paper_meta = (derive_paper_id(pdf_path), compute_document_version(pdf_path))
+            current_section = ""
+            total_pages = len(doc)
+            for page_num, blocks in enumerate(raw_pages, start=1):
+                page_chunks, current_section = self._build_page_chunks(
+                    blocks, edge_noise, pdf_path, page_num, total_pages, current_section, paper_meta
                 )
                 all_chunks.extend(page_chunks)
-
-                # Cập nhật current_section từ các heading được detect trong trang này
-                for block in blocks:
-                    if block["is_heading"] and block["text"].strip():
-                        current_section = block["text"].strip()
-
             doc.close()
-
         except Exception as e:
             logger.error("[PDFParser] Lỗi khi bóc tách '%s': %s", file_name, e)
-
-        logger.info("[PDFParser] Hoàn thành: %s -> %d chunks.", file_name, len(all_chunks))
         return all_chunks
 
-    def save_markdown(self, pdf_path: str, output_dir: str) -> str:
-        """
-        Bóc tách PDF và lưu kết quả ra file Markdown trong thư mục 02_Knowledge/.
 
-        Args:
-            pdf_path  : Đường dẫn file PDF nguồn.
-            output_dir: Thư mục đích (Obsidian_Vault/02_Knowledge/).
-
-        Returns:
-            Đường dẫn file Markdown đã lưu.
-        """
-        file_stem = Path(pdf_path).stem
-        os.makedirs(output_dir, exist_ok=True)
-        output_path = os.path.join(output_dir, f"{file_stem}.md")
-
-        chunks = self.parse(pdf_path)
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(f"# {file_stem}\n\n")
-            for chunk in chunks:
-                f.write(f"<!-- Page {chunk['page']} -->\n")
-                f.write(chunk["text"] + "\n\n---\n\n")
-
-        logger.info(f"[PDFParser] Đã lưu Markdown: {output_path}")
-        return output_path
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  PPTXParser - Bóc tách Slide PPTX bằng Gemini Vision API
-# ══════════════════════════════════════════════════════════════════════════════
 class PPTXParser(IParser):
-    """
-    Bóc tách file Slide PowerPoint theo 2 chế độ:
+    """Bóc tách file Slide PowerPoint (Shapes + optional Gemini cleanup)."""
 
-    Chế độ hiện tại - Text+Gemini (mặc định):
-      1. Trích xuất text thô từ từng shape trong slide bằng python-pptx.
-      2. Gửi text lên Gemini Flash để làm sạch cấu trúc, nhận diện thuật ngữ học thuật.
-      3. Gài time.sleep(4) giữa mỗi slide để chống Rate Limit (15 req/phút Google Free).
-
-    Chế độ tương lai - Vision Image (nâng cấp sau):
-      Render slide thành PNG qua win32com (yêu cầu Microsoft Office cài sẵn).
-      Gửi ảnh thật lên Gemini Vision API để đọc biểu đồ, hình minh họa.
-      Sử dụng USE_VISION_MODE = True khi có Microsoft Office.
-
-    Yêu cầu: GEMINI_API_KEY trong file .env.
-    """
-
-    # Cờ cho phép chuyển sang chế độ Vision thật sự (nâng cấp tương lai)
     USE_VISION_MODE = False
+    GEMINI_PROMPT_TEXT = (
+        "Bạn là trợ lý học thuật. Hãy làm sạch và giữ lại nội dung học thuật quan trọng của slide "
+        "dưới dạng plain text."
+    )
 
-    GEMINI_PROMPT_TEXT = """Bạn là trợ lý học thuật. Dưới đây là nội dung text thô trích xuất từ một slide thuyết trình.
-Nhiệm vụ: Làm sạch, cấu trúc hóa và giữ lại toàn bộ nội dung học thuật quan trọng.
-Trả về văn bản thuần túy (plain text), không dùng JSON, không thêm bình luận."""
-
-    def __init__(self):
+    def __init__(self) -> None:
         self._client = None
         if not GEMINI_API_KEY or "điền" in GEMINI_API_KEY.lower():
-            logger.warning(
-                "[PPTXParser] Thiếu GEMINI_API_KEY. Sẽ chỉ dùng text thô từ shapes."
-            )
+            logger.warning("[PPTXParser] Thiếu GEMINI_API_KEY. Sẽ chỉ dùng text thô từ shapes.")
         else:
             self._client = genai.Client(api_key=GEMINI_API_KEY)
-
-    # ── Hook cho chế độ Vision Image tương lai ─────────────────────────────────
-    # Để bật chế độ Vision:
-    #   1. Đặt USE_VISION_MODE = True
-    #   2. Thêm method _render_slide_to_png(slide) dùng win32com.client
-    #   3. Gửi kết quả PNG dạng bytes lên Gemini với mime_type="image/png"
 
     def supported_extensions(self) -> List[str]:
         return [".pptx"]
 
+    def _clean_slide_text(self, slide_idx: int, raw_slide_text: str) -> str:
+        if not self._client:
+            return raw_slide_text
+        try:
+            prompt = f"{self.GEMINI_PROMPT_TEXT}\n\nNỘI DUNG SLIDE {slide_idx}:\n{raw_slide_text}"
+            resp = self._client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=prompt,
+                config=genai_types.GenerateContentConfig(temperature=0.1, max_output_tokens=1024),
+            )
+            return resp.text.strip()
+        except Exception as e:
+            logger.warning("[PPTXParser] Gemini lỗi slide %d: %s", slide_idx, e)
+            return raw_slide_text
+
     def parse(self, pptx_path: str) -> List[Dict[str, Any]]:
-        """
-        Bóc tách toàn bộ file PPTX.
-
-        Args:
-            pptx_path: Đường dẫn tuyệt đối đến file PPTX.
-
-        Returns:
-            Danh sách chunk chuẩn, sẵn sàng đưa vào Qdrant.
-        """
+        """Bóc tách toàn bộ file PPTX."""
         if not PPTX_AVAILABLE:
-            logger.error("[PPTXParser] Thiếu thư viện python-pptx hoặc Pillow.")
+            logger.error("[PPTXParser] Thiếu thư viện python-pptx.")
             return []
-
-        file_name = Path(pptx_path).name
-        logger.info(f"[PPTXParser] Bắt đầu bóc tách: {file_name}")
-
         prs = Presentation(pptx_path)
-        all_chunks = []
+        all_chunks: List[Dict[str, Any]] = []
         total_slides = len(prs.slides)
-
-        for slide_idx, slide in enumerate(prs.slides, start=1):
-            logger.info(f"[PPTXParser] Đang xử lý slide {slide_idx}/{total_slides}...")
-
-            # Bước 1: Luôn trích xuất text thô từ shapes (nhanh, không cần API)
-            raw_texts = [
-                shape.text.strip()
-                for shape in slide.shapes
-                if hasattr(shape, "text") and shape.text.strip()
-            ]
-            raw_slide_text = "\n".join(raw_texts)
-
-            if not raw_slide_text.strip():
-                logger.info(f"[PPTXParser] Slide {slide_idx} rỗng, bỏ qua.")
-                # Vẫn ngủ để giữ kịoảng cách giữa các API call
-                if self._client and slide_idx < total_slides:
-                    time.sleep(PPTX_SLEEP_SECONDS)
-                continue
-
-            slide_text = raw_slide_text
-
-            # Bước 2: Nếu có Gemini client, gửi text lên để làm sạch cấu trúc học thuật
-            # (Thực sự gọi API - không bỏ qua)
-            if self._client:
-                try:
-                    prompt = (
-                        self.GEMINI_PROMPT_TEXT +
-                        f"\n\nNỘI DUNG SLIDE {slide_idx}:\n{raw_slide_text}"
+        for idx, slide in enumerate(prs.slides, start=1):
+            raw = "\n".join(s.text.strip() for s in slide.shapes if hasattr(s, "text") and s.text.strip())
+            if raw.strip():
+                text = self._clean_slide_text(idx, raw)
+                if len(text.strip()) >= 30:
+                    all_chunks.extend(
+                        chunk_by_paragraph(text=text, source=str(pptx_path), page=idx, metadata={"file_type": "pptx", "total_slides": total_slides})
                     )
-                    response = self._client.models.generate_content(
-                        model="gemini-1.5-flash",
-                        contents=prompt,
-                        config=genai_types.GenerateContentConfig(
-                            temperature=0.1,
-                            max_output_tokens=1024,
-                        ),
-                    )
-                    slide_text = response.text.strip()
-                    logger.info(
-                        f"[PPTXParser] Gemini đã làm sạch slide {slide_idx}: "
-                        f"{len(raw_slide_text)} -> {len(slide_text)} ky tu"
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"[PPTXParser] Gemini lỗi slide {slide_idx}: {e}. "
-                        f"Giữ lại text thô."
-                    )
-                    slide_text = raw_slide_text  # Fallback về text thô nếu Gemini lỗi
-
-            # Chunk nội dung slide vừa trích xuất
-            if slide_text and len(slide_text.strip()) >= 30:
-                slide_chunks = chunk_by_paragraph(
-                    text=slide_text,
-                    source=file_name,
-                    page=slide_idx,
-                    metadata={"file_type": "pptx", "total_slides": total_slides},
-                )
-                all_chunks.extend(slide_chunks)
-
-            # *** CHỐT CHẶN AN TOÀN: Ngủ 4 giây giữa mỗi slide ***
-            # Tránh vượt quá giới hạn 15 requests/phút của Google AI Free Tier
-            # [BUG-1 FIX] Dùng self._client (genai.Client) thay vì self._model (không tồn tại)
-            if self._client and slide_idx < total_slides:
-                logger.info(f"[PPTXParser] Đang chờ {PPTX_SLEEP_SECONDS}s (chống Rate Limit)...")
+            if self._client and idx < total_slides:
                 time.sleep(PPTX_SLEEP_SECONDS)
-
-        logger.info(f"[PPTXParser] Hoàn thành: {file_name} -> {len(all_chunks)} chunks.")
         return all_chunks
 
-    def save_markdown(self, pptx_path: str, output_dir: str) -> str:
-        """
-        Bóc tách PPTX và lưu kết quả ra file Markdown trong thư mục 02_Knowledge/.
-        """
-        file_stem = Path(pptx_path).stem
-        os.makedirs(output_dir, exist_ok=True)
-        output_path = os.path.join(output_dir, f"{file_stem}.md")
 
-        chunks = self.parse(pptx_path)
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(f"# {file_stem}\n\n")
-            for chunk in chunks:
-                f.write(f"<!-- Slide {chunk['page']} -->\n")
-                f.write(chunk["text"] + "\n\n---\n\n")
-
-        logger.info(f"[PPTXParser] Đã lưu Markdown: {output_path}")
-        return output_path
-
-
-# ─── Factory function tiện lợi ────────────────────────────────────────────────
-class ParserRegistry:
-    _parsers = {}
-    
-    @classmethod
-    def register(cls, parser):
-        for ext in parser.supported_extensions():
-            cls._parsers[ext.lower()] = parser
-            
-    @classmethod
-    def get(cls, file_path: str):
-        from pathlib import Path
-        ext = Path(file_path).suffix.lower()
-        if ext not in cls._parsers:
-            import logging
-            logger = logging.getLogger("Parser")
-            logger.warning(f"[Parser] Định dạng không hỗ trợ: '{ext}'. Bỏ qua file.")
-            return None
-        return cls._parsers[ext]
-
-ParserRegistry.register(PDFParser())
-ParserRegistry.register(PPTXParser())
-
-class NCKHParser(IParser):
-    """
-    Parser đặc thù cho đề tài NCKH (Sprint 5).
-    Áp dụng Parent-Child Chunking theo ADR-002.
-    """
+class HTMLParser(IParser):
     def supported_extensions(self) -> List[str]:
-        return [".nckh.pdf"]  # Dùng đuôi riêng để không conflict với PDFParser thường
+        return [".html", ".htm"]
 
     def parse(self, file_path: str) -> List[Dict[str, Any]]:
-        import fitz
-        
+        return _make_parent_child_chunks(extract_html_sections(file_path), file_path, "html_lxml", chunk_by_paragraph)
+
+
+class DOCXParser(IParser):
+    def supported_extensions(self) -> List[str]:
+        return [".docx"]
+
+    def parse(self, file_path: str) -> List[Dict[str, Any]]:
+        return _make_parent_child_chunks(extract_docx_sections(file_path), file_path, "docx_xml", chunk_by_paragraph)
+
+
+class TXTParser(IParser):
+    def supported_extensions(self) -> List[str]:
+        return [".txt", ".md"]
+
+    def parse(self, file_path: str) -> List[Dict[str, Any]]:
+        return _make_parent_child_chunks(extract_txt_sections(file_path), file_path, "txt_regex", chunk_by_paragraph)
+
+
+class ParserRegistry:
+    """Bảng đăng ký parser theo đuôi file."""
+
+    _parsers: Dict[str, IParser] = {}
+
+    @classmethod
+    def register(cls, parser: IParser) -> None:
+        """Đăng ký một IParser theo các phần mở rộng được hỗ trợ."""
+        for ext in parser.supported_extensions():
+            cls._parsers[ext.lower()] = parser
+
+    @classmethod
+    def get(cls, file_path: str) -> Optional[IParser]:
+        """Trả về parser phù hợp cho đường dẫn file."""
+        ext = Path(file_path).suffix.lower()
+        parser = cls._parsers.get(ext)
+        if parser is None:
+            logger.warning("[Parser] Định dạng không hỗ trợ: '%s'. Bỏ qua file.", ext)
+        return parser
+
+
+for _p in (PDFParser(), PPTXParser(), HTMLParser(), DOCXParser(), TXTParser()):
+    ParserRegistry.register(_p)
+
+
+class NCKHParser(IParser):
+    """Parser đặc thù theo ADR-002."""
+
+    def supported_extensions(self) -> List[str]:
+        return [".nckh.pdf"]
+
+    def parse(self, file_path: str) -> List[Dict[str, Any]]:
         doc = fitz.open(file_path)
-        chunks = []
-        full_text = ""
-        
-        for i, page in enumerate(doc):
-            full_text += page.get_text("text") + "\n"
-            
-        # Parent-Child chunking cho NCKH
-        paragraphs = chunk_by_paragraph(full_text, source=file_path, page=0)
-        
-        for p in paragraphs:
-            parent_text = p["text"]
-            # Tạo child chunks
-            words = parent_text.split()
-            child_size = 40
-            for j in range(0, len(words), child_size):
-                child_text = " ".join(words[j:j+child_size])
-                if len(child_text) > 50:
-                    chunks.append({
-                        "text": child_text,
-                        "parent_text": parent_text,
-                        "source": file_path,
-                        "page": p.get("page", 0),
-                        "section": p.get("section", ""),
-                        "type": "child_chunk"
-                    })
+        full_text = "\n".join(page.get_text("text") for page in doc)
+        doc.close()
+        chunks: List[Dict[str, Any]] = []
+        for p in chunk_by_paragraph(full_text, source=file_path, page=0):
+            words = p["text"].split()
+            for j in range(0, len(words), 40):
+                child = " ".join(words[j : j + 40])
+                if len(child) > 50:
+                    chunks.append({"text": child, "parent_text": p["text"], "source": file_path, "page": 0, "section": p.get("section", ""), "type": "child_chunk"})
         return chunks
+
 
 ParserRegistry.register(NCKHParser())
 
 
-def parse_document(file_path: str):
+def parse_document(file_path: str) -> List[Dict[str, Any]]:
+    """Tiện ích gọi parser phù hợp theo đuôi file."""
     parser = ParserRegistry.get(file_path)
-    if parser is None:
-        return []
-    return parser.parse(file_path)
+    return parser.parse(file_path) if parser else []
 
 
-# ─── Test nhanh khi chạy trực tiếp ───────────────────────────────────────────
-if __name__ == "__main__":
-    from dotenv import load_dotenv
-    load_dotenv()  # Chỉ load khi chạy file độc lập để test
-
-    import sys
-    if len(sys.argv) < 2:
-        print("Cách dùng: python parser.py <đường_dẫn_file.pdf|.pptx>")
-        sys.exit(1)
-
-    test_path = sys.argv[1]
-    print(f"\n--- Test Parser: {test_path} ---")
-    chunks = parse_document(test_path)
-    print(f"\nKết quả: {len(chunks)} chunks")
-    for i, c in enumerate(chunks[:3]):
-        print(f"\n[Chunk {i+1}] Source: {c['source']} | Page: {c['page']}")
-        print(f"  Text: {c['text'][:150]}...")
+def parse_with_quality_gate(file_path: str) -> Tuple[List[Dict[str, Any]], Any]:
+    """Parse tài liệu qua thác định dạng và trả về (chunks, ParseQualityReport)."""
+    chunks = parse_document(file_path)
+    ext = Path(file_path).suffix.lower()
+    report = evaluate_parse_quality(
+        paper_id=derive_paper_id(file_path),
+        chunks=chunks,
+        page_mapping_preserved=(ext == ".pdf"),
+    )
+    return chunks, report

@@ -1,403 +1,305 @@
 """
-watchdog_listener.py - Tiến trình Giám sát Hộp thư Tài liệu (Inbox Watcher)
-=============================================================================
-Chức năng:
-  - Giám sát liên tục thư mục 01_Inbox/ của Obsidian Vault bằng watchdog.
-  - Khi phát hiện file PDF/PPTX mới được thả vào, tự động kích hoạt luồng:
-      1. Parser bóc tách tài liệu -> chunks
-      2. HybridRAG nạp chunks vào Qdrant Local + Neo4j Cloud
-      3. Di chuyển file gốc sang 02_Knowledge/ để tránh xử lý lại
-  - Chạy ngầm bằng asyncio trong Worker Thread riêng (không block UI thread).
-  - Hàng đợi asyncio.Queue đảm bảo không xử lý đồng thời quá nhiều file cùng lúc
-    (bảo vệ RAM và tránh bùng Rate Limit API).
-
-Thiết kế:
-  - InboxEventHandler : Bắt sự kiện file system và đẩy đường dẫn vào Queue.
-  - InboxWatcher      : Khởi chạy watchdog Observer + asyncio event loop ngầm.
-  - start_watcher()   : Hàm tiện lợi để khởi chạy từ main.py.
+watchdog_listener.py — Tiến trình Giám sát Hộp thư Tài liệu (01_Inbox/) & Hồ sơ Obsidian.
+Layer 0 thuần khiết: di chuyển sang 02_Knowledge/ trước khi parse, kiểm Parse Quality Gate,
+cách ly file lỗi sang 01_Inbox/_failed/, chỉ nhận file nằm trực tiếp trong 01_Inbox/.
 """
-
-import os
 import asyncio
 import logging
+import os
 import shutil
 import threading
+import time
+from datetime import datetime as _dt
 from pathlib import Path
-from src.core.entity_extractor import GeminiEntityExtractor
-from typing import Optional
+from typing import Any, Callable, Optional
 
+from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler, FileCreatedEvent
 
-# ─── Logging ─────────────────────────────────────────────────────────────────
-# [S3-FIX] Không gọi basicConfig ở đây — main.py đã cấu hình toàn cục với
-# FileHandler + StreamHandler. Gọi lại chỉ tạo duplicate handler.
 logger = logging.getLogger("WatchdogListener")
 
-# ─── Định dạng file được chấp nhận ────────────────────────────────────────────
-SUPPORTED_EXTENSIONS = {".pdf", ".pptx", ".ppt"}
+SUPPORTED_EXTENSIONS = {".pdf", ".pptx", ".ppt", ".docx", ".txt", ".md", ".html", ".htm"}
 
-
-
-# ══════════════════════════════════════════════════════════════════════════════
-#  InboxEventHandler - Bắt sự kiện file mới
-# ══════════════════════════════════════════════════════════════════════════════
-import time
 
 class InboxEventHandler(FileSystemEventHandler):
-    """
-    Lắng nghe sự kiện 'file mới được tạo' hoặc 'chỉnh sửa' trong thư mục 01_Inbox/.
-    Có tích hợp cơ chế Debounce (Đệm thời gian 2s) để tránh Windows bắn quá nhiều
-    sự kiện on_modified liên tiếp gây gọi API trùng lặp.
-    """
+    """Lắng nghe 01_Inbox/ (chỉ file trực tiếp trong inbox) và User_Profile.md với Debounce 2s."""
 
-    def __init__(self, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop):
-        """
-        Args:
-            queue: Hàng đợi bất đồng bộ nhận đường dẫn file mới.
-            loop : Event loop của Worker Thread (để thread-safe queue.put).
-        """
+    def __init__(
+        self,
+        queue: asyncio.Queue,
+        loop: asyncio.AbstractEventLoop,
+        inbox_path: str = "",
+        profile_path: Optional[str] = None,
+        on_profile_changed: Optional[Callable[[], None]] = None,
+    ) -> None:
         super().__init__()
         self._queue = queue
         self._loop = loop
-        self._debounce_dict = {}
+        self._inbox_dir_norm = os.path.normcase(os.path.abspath(inbox_path)) if inbox_path else ""
+        self._profile_path = os.path.normcase(os.path.abspath(profile_path)) if profile_path else ""
+        self._on_profile_changed = on_profile_changed
+        self._debounce_dict: dict[str, float] = {}
 
-    def on_created(self, event):
+    def on_created(self, event: FileSystemEvent) -> None:
+        """Xử lý sự kiện tạo file mới."""
         self._handle_event(event)
 
-    def on_modified(self, event):
+    def on_modified(self, event: FileSystemEvent) -> None:
+        """Xử lý sự kiện chỉnh sửa file."""
         self._handle_event(event)
 
-    def _handle_event(self, event):
-        """Xử lý chung cho created và modified với Debounce."""
+    def _handle_event(self, event: FileSystemEvent) -> None:
         if event.is_directory:
             return
-
         file_path = Path(event.src_path)
-        ext = file_path.suffix.lower()
-
-        if ext not in SUPPORTED_EXTENSIONS:
-            return
-
-        # Bỏ qua file ẩn (file tạm của hệ điều hành, .DS_Store, ~$temp.pptx...)
         if file_path.name.startswith(".") or file_path.name.startswith("~$"):
             return
 
-        current_time = time.time()
-        path_str = str(file_path)
-        last_time = self._debounce_dict.get(path_str, 0)
+        abs_norm = os.path.normcase(os.path.abspath(str(file_path)))
+        now = time.time()
+        if now - self._debounce_dict.get(abs_norm, 0.0) < 2.0:
+            return
+        self._debounce_dict[abs_norm] = now
 
-        # DEBOUNCE: Nếu chưa quá 2 giây kể từ sự kiện cuối, bỏ qua
-        if current_time - last_time < 2.0:
+        if self._profile_path and abs_norm == self._profile_path:
+            if self._on_profile_changed:
+                logger.info("[Watchdog] Phát hiện thay đổi trên User_Profile.md (Debounced).")
+                self._on_profile_changed()
             return
 
-        self._debounce_dict[path_str] = current_time
-        # [B4-FIX] Don dep debounce_dict khi qua 100 entries de tranh memory leak
-        # khi nhieu file duoc drop vao inbox qua nhieu ngay. Xoa cac entry cu nhat.
+        parent_norm = os.path.normcase(os.path.abspath(str(file_path.parent)))
+        if self._inbox_dir_norm and parent_norm != self._inbox_dir_norm:
+            return
+
+        if file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            return
         if len(self._debounce_dict) > 100:
-            oldest_keys = sorted(self._debounce_dict, key=lambda k: self._debounce_dict[k])[:50]
-            for k in oldest_keys:
+            oldest = sorted(self._debounce_dict, key=lambda k: self._debounce_dict[k])[:50]
+            for k in oldest:
                 del self._debounce_dict[k]
-        logger.info(f"[Watchdog] 📥 Phát hiện tài liệu mới (Debounced): {file_path.name}")
 
-        # Thread-safe: đưa đường dẫn vào asyncio Queue từ OS thread
-        asyncio.run_coroutine_threadsafe(
-            self._queue.put(path_str),
-            self._loop
-        )
+        logger.info("[Watchdog] Phát hiện tài liệu mới trong Inbox: %s", file_path.name)
+        asyncio.run_coroutine_threadsafe(self._queue.put(str(file_path)), self._loop)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  InboxWatcher - Điều phối toàn bộ luồng giám sát & xử lý ngầm
-# ══════════════════════════════════════════════════════════════════════════════
 class InboxWatcher:
-    """
-    Kết hợp watchdog Observer + asyncio Worker để giám sát và xử lý tài liệu:
-
-    Kiến trúc luồng:
-    ┌────────────────────────────────────────────────────────────────┐
-    │  OS Thread (watchdog Observer)                                  │
-    │    └── InboxEventHandler.on_created() -> Queue.put(path)        │
-    │                                                                  │
-    │  Worker Thread (asyncio event loop)                              │
-    │    └── _process_queue() -> parse -> ingest -> move file          │
-    └────────────────────────────────────────────────────────────────┘
-
-    Tách biệt 2 luồng đảm bảo UI Thread KHÔNG bao giờ bị chặn khi
-    đang bóc tách file PDF học thuật hàng trăm trang.
-    """
+    """Kết hợp watchdog Observer + asyncio Worker để nạp tài liệu an toàn."""
 
     def __init__(
         self,
         inbox_path: str,
         knowledge_path: str,
-        hybrid_rag=None,
-    ):
-        """
-        Args:
-            inbox_path    : Đường dẫn đến Obsidian_Vault/01_Inbox/.
-            knowledge_path: Đường dẫn đến Obsidian_Vault/02_Knowledge/ (thư mục đích).
-            hybrid_rag    : Instance HybridRAG đã khởi tạo (optional, có thể inject sau).
-        """
+        hybrid_rag: Any = None,
+        llm_client: Any = None,
+        profile_path: Optional[str] = None,
+        on_profile_changed: Optional[Callable[[], None]] = None,
+        on_document_ingested: Optional[Callable[[str, list, Any], Any]] = None,
+    ) -> None:
         self.inbox_path = inbox_path
         self.knowledge_path = knowledge_path
+        self.failed_path = os.path.join(inbox_path, "_failed")
         self._hybrid_rag = hybrid_rag
-        self._entity_extractor = GeminiEntityExtractor()
+        self._llm_client = llm_client
+        self._profile_path = profile_path
+        self._on_profile_changed = on_profile_changed
+        self._on_document_ingested = on_document_ingested
 
-        # Tạo thư mục nếu chưa tồn tại
         os.makedirs(inbox_path, exist_ok=True)
         os.makedirs(knowledge_path, exist_ok=True)
+        os.makedirs(self.failed_path, exist_ok=True)
 
-        # [C2-FIX] Queue KHÔNG tạo ở đây (main thread) mà sẽ được tạo bên trong
-        # _run_async_loop() SAU KHI asyncio.set_event_loop() được gọi.
-        # Tạo Queue ở main thread trước khi loop chạy là race condition.
         self._queue: Optional[asyncio.Queue] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._observer: Optional[Observer] = None
         self._worker_thread: Optional[threading.Thread] = None
         self._running = False
-        self._loop_ready = threading.Event()   # [C2-FIX] Signal khi loop đã sẵn sàng
+        self._loop_ready = threading.Event()
 
-    def set_hybrid_rag(self, hybrid_rag):
-        """Inject HybridRAG instance sau khi khởi tạo (dependency injection)."""
+    def set_hybrid_rag(self, hybrid_rag: Any) -> None:
+        """Inject HybridRAG instance sau khi khởi tạo."""
         self._hybrid_rag = hybrid_rag
 
-    def start(self):
-        """
-        Khởi động toàn bộ hệ thống giám sát ngầm:
-        1. Tạo asyncio event loop mới trên Worker Thread.
-        2. Worker Thread khởi tạo Queue RỒI mới signal sẵn sàng.
-        3. Khởi động watchdog Observer SAU KHI loop đã chạy.
-
-        [C2-FIX] Observer chỉ start sau khi _loop_ready.wait() trả về True,
-        đảm bảo không có sự kiện file nào đến trước khi Queue được tạo.
-        """
+    def start(self) -> None:
+        """Khởi động asyncio loop và watchdog Observer."""
         self._running = True
         self._loop = asyncio.new_event_loop()
         self._loop_ready.clear()
 
-        # Khởi động Worker Thread — Queue sẽ được tạo bên trong thread này
         self._worker_thread = threading.Thread(
-            target=self._run_async_loop,
-            name="InboxWorker",
-            daemon=True,
+            target=self._run_async_loop, name="InboxWorker", daemon=True
         )
         self._worker_thread.start()
 
-        # [C2-FIX] Chờ worker thread báo hiệu Queue đã sẵn sàng (tối đa 5 giây)
         if not self._loop_ready.wait(timeout=5.0):
             logger.error("[Watchdog] Worker loop không khởi động được trong 5s!")
             return
 
-        # Chỉ bắt đầu lắng nghe file SAU KHI Queue đã tồn tại
-        event_handler = InboxEventHandler(queue=self._queue, loop=self._loop)
+        handler = InboxEventHandler(
+            queue=self._queue,
+            loop=self._loop,
+            inbox_path=self.inbox_path,
+            profile_path=self._profile_path,
+            on_profile_changed=self._on_profile_changed,
+        )
         self._observer = Observer()
-        self._observer.schedule(event_handler, path=self.inbox_path, recursive=False)
+        self._observer.schedule(handler, path=self.inbox_path, recursive=False)
+        if self._profile_path and os.path.isdir(os.path.dirname(self._profile_path)):
+            self._observer.schedule(handler, path=os.path.dirname(self._profile_path), recursive=False)
         self._observer.start()
+        logger.info("[Watchdog] Đang giám sát thư mục: %s", self.inbox_path)
 
-        logger.info("[Watchdog] 👁️  Đang giám sát thư mục: %s", self.inbox_path)
-        logger.info("[Watchdog] Hệ thống sẵn sàng nhận tài liệu mới.")
-
-    def stop(self):
-        """Dừng toàn bộ hệ thống giám sát và dọn sạch tài nguyên."""
+    def stop(self) -> None:
+        """Dừng watchdog Observer và dọn tài nguyên."""
         self._running = False
         if self._observer:
             self._observer.stop()
             self._observer.join()
-            logger.info("[Watchdog] Observer đã dừng.")
         logger.info("[Watchdog] Đã dừng hệ thống giám sát.")
 
-    def _run_async_loop(self):
-        """
-        Chạy asyncio event loop trên Worker Thread.
-        [C2-FIX] Tạo Queue TẠI ĐÂY sau khi set_event_loop() — đảm bảo
-        Queue được gắn đúng vào event loop đang chạy trong thread này.
-        """
+    def _run_async_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
-        # Tạo Queue trong ngữ cảnh event loop đã được set
         self._queue = asyncio.Queue()
-        # Báo hiệu cho start() biết Queue đã sẵn sàng
         self._loop_ready.set()
         self._loop.run_until_complete(self._process_queue())
 
-    async def _process_queue(self):
-        """
-        Coroutine chay vinh vien, lay file path tu Queue va xu ly tuan tu.
-        Xu ly tuan tu (khong concurrent) de tranh bung phat Rate Limit API.
-        """
-        logger.info("[Watchdog] Worker Queue dang lang nghe...")
+    async def _process_queue(self) -> None:
+        logger.info("[Watchdog] Worker Queue đang lắng nghe...")
         while self._running:
             try:
-                # Cho file moi trong Queue (timeout 1s de co the kiem tra _running)
                 file_path = await asyncio.wait_for(self._queue.get(), timeout=1.0)
                 await self._handle_new_file(file_path)
                 self._queue.task_done()
             except asyncio.TimeoutError:
-                continue  # Timeout binh thuong, tiep tuc vong lap
+                continue
             except asyncio.CancelledError:
-                # [BUG-10 FIX] CancelledError phai duoc re-raise de asyncio co the
-                # dung sach event loop khi loop.stop() duoc goi tu stop().
-                logger.info("[Watchdog] Queue worker da bi huy, dung sach.")
+                logger.info("[Watchdog] Queue worker bị hủy, dừng sạch.")
                 break
             except Exception as e:
-                logger.error("[Watchdog] Loi trong process_queue: %s", e, exc_info=True)
+                logger.error("[Watchdog] Lỗi trong process_queue: %s", e, exc_info=True)
 
-    async def _handle_new_file(self, file_path: str):
-        """
-        Xử lý một file tài liệu mới:
-        1. Bóc tách (parse) -> chunks
-        2. Nạp vào HybridRAG (Qdrant + Neo4j)
-        3. Lưu Markdown vào 02_Knowledge/
-        4. Di chuyển file gốc sang 02_Knowledge/ để đánh dấu đã xử lý
+    async def _wait_for_file_stable(self, path: Path) -> bool:
+        prev_size = -1
+        for _ in range(12):
+            await asyncio.sleep(0.5)
+            if not path.exists():
+                continue
+            curr_size = path.stat().st_size
+            if curr_size > 0 and curr_size == prev_size:
+                return True
+            prev_size = curr_size
+        return False
 
-        Args:
-            file_path: Đường dẫn tuyệt đối đến file mới trong 01_Inbox/.
-        """
-        path = Path(file_path)
-        logger.info("[Watchdog] Bat dau xu ly: %s", path.name)
+    def _move_to_final_knowledge_path(self, src_path: str) -> str:
+        """Di chuyển file sang 02_Knowledge/ trước khi parse để mọi chunk giữ đường dẫn vĩnh viễn."""
+        src = Path(src_path)
+        dest_path = os.path.join(self.knowledge_path, src.name)
+        if os.path.exists(dest_path):
+            stem, ext = os.path.splitext(src.name)
+            ts = _dt.now().strftime("%Y%m%d_%H%M%S")
+            dest_path = os.path.join(self.knowledge_path, f"{stem}_{ts}{ext}")
+            logger.warning("[Watchdog] File trùng tên, đổi thành: %s", os.path.basename(dest_path))
+        if os.path.abspath(src_path) != os.path.abspath(dest_path):
+            shutil.move(src_path, dest_path)
+        return dest_path
 
-        try:
-            # [I1 FIX] Windows race condition: on_created() kich hoat khi file bat dau ghi,
-            # nhung file co the chua ghi xong. Poll size de biet khi nao file on dinh.
-            prev_size = -1
-            for attempt in range(12):   # Toi da 6 giay (12 x 0.5s)
-                await asyncio.sleep(0.5)
-                if not path.exists():
-                    continue
-                curr_size = path.stat().st_size
-                if curr_size > 0 and curr_size == prev_size:
-                    break   # Size on dinh -> file da ghi xong
-                prev_size = curr_size
-            else:
-                logger.warning("[Watchdog] File '%s' khong on dinh sau 6s. Bo qua.", path.name)
-                return
+    def _quarantine_failed_file(self, src_path: str, reason: str) -> str:
+        """Chuyển file parse lỗi sang 01_Inbox/_failed/ kèm file `.error.log`."""
+        os.makedirs(self.failed_path, exist_ok=True)
+        src = Path(src_path)
+        dest = os.path.join(self.failed_path, src.name)
+        if os.path.exists(dest):
+            stem, ext = os.path.splitext(src.name)
+            dest = os.path.join(self.failed_path, f"{stem}_{_dt.now().strftime('%H%M%S')}{ext}")
+        if os.path.exists(src_path):
+            shutil.move(src_path, dest)
+        Path(f"{dest}.error.log").write_text(f"[{_dt.now().isoformat()}] {reason}\n", encoding="utf-8")
+        logger.warning("[Watchdog] Cách ly tài liệu lỗi -> %s (%s)", dest, reason)
+        return dest
 
-            # Bước 1: Import parser (tránh circular import)
-            from src.utils.parser import parse_document, PDFParser, PPTXParser
-
-            # Bóc tách tài liệu thành chunks (chạy trong executor để không block event loop)
-            # [BUG-3 FIX] Dùng get_running_loop() thay vì get_event_loop() (deprecated Python 3.10+,
-            # raise RuntimeError trong 3.12+ nếu không có loop đang chạy trong context hiện tại).
-            loop = asyncio.get_running_loop()
-            chunks = await loop.run_in_executor(None, parse_document, file_path)
-
-            if not chunks:
-                logger.warning("[Watchdog] Khong boc tach duoc chunk nao tu: %s", path.name)
-                return
-
-            logger.info("[Watchdog] Boc tach duoc %d chunks tu %s", len(chunks), path.name)
-
-            # Bước 2: Lưu Markdown sang 02_Knowledge/
-            # [BUG-3 FIX] Tiếp tục dùng get_running_loop() cho nhất quán
-            loop = asyncio.get_running_loop()
-            md_output_path = await loop.run_in_executor(
-                None,
-                self._save_markdown,
-                file_path,
-                chunks,
+    def _ingest_chunks_sync(self, chunks: list) -> None:
+        if not self._hybrid_rag:
+            logger.warning("[Watchdog] HybridRAG chưa được inject — bỏ qua lưu DB.")
+            return
+        if hasattr(self._hybrid_rag, "ingest_document_dual_write"):
+            res = self._hybrid_rag.ingest_document_dual_write(chunks)
+            logger.info(
+                "[Watchdog] Nạp Dual-Write (%s Qdrant, %s Neo4j, %s).",
+                res.get("chunks_stored", len(chunks)),
+                res.get("neo4j_nodes", 0),
+                res.get("neo4j_status", "UNKNOWN"),
             )
+        else:
+            self._hybrid_rag.qdrant.upsert_chunks(chunks)
 
-            # Bước 3: Nạp vào HybridRAG (Dual-Write Qdrant + Neo4j Physical Tree)
-            if self._hybrid_rag:
-                if hasattr(self._hybrid_rag, "ingest_document_dual_write"):
-                    res = await loop.run_in_executor(
-                        None,
-                        self._hybrid_rag.ingest_document_dual_write,
-                        chunks,
-                    )
-                    logger.info(f"[Watchdog] ✅ Đã nạp Dual-Write ({res.get('chunks_stored', len(chunks))} chunks Qdrant, {res.get('neo4j_nodes', 0)} nodes Neo4j).")
-                else:
-                    await loop.run_in_executor(
-                        None,
-                        self._hybrid_rag.qdrant.upsert_chunks,
-                        chunks,
-                    )
-                    logger.info(f"[Watchdog] ✅ Đã nạp {len(chunks)} chunks vào Qdrant.")
+    async def _handle_new_file(self, file_path: str) -> None:
+        """Verify -> Move -> Parse + Quality Gate -> Quarantine nếu lỗi -> Layer 2 Ingestion."""
+        path = Path(file_path)
+        if not path.exists():
+            logger.debug("[Watchdog] Bỏ qua sự kiện trùng cho file đã xử lý: %s", path.name)
+            return
+        logger.info("[Watchdog] Bắt đầu xử lý: %s", path.name)
+        final_path = file_path
+        try:
+            if not await self._wait_for_file_stable(path):
+                logger.warning("[Watchdog] File '%s' không ổn định sau 6s.", path.name)
+                return
+
+            final_path = self._move_to_final_knowledge_path(file_path)
+            from src.shared.rag_config import get_rag_config
+            from src.utils.parser import parse_with_quality_gate
+
+            loop = asyncio.get_running_loop()
+            chunks, report = await loop.run_in_executor(None, parse_with_quality_gate, final_path)
+            min_clean = get_rag_config().parse_gate.min_clean_ratio
+            if not chunks or report.char_clean_ratio < min_clean:
+                reason = "; ".join(report.warnings) if report.warnings else "0 chunks / garbled text"
+                await loop.run_in_executor(None, self._quarantine_failed_file, final_path, reason)
+                return
+
+            for c in chunks:
+                c["source"] = final_path
+                meta = c.setdefault("metadata", {})
+                meta["doc_path"] = final_path
+
+            if self._on_document_ingested is not None:
+                await loop.run_in_executor(None, self._on_document_ingested, final_path, chunks, report)
             else:
-                logger.warning(
-                    "[Watchdog] HybridRAG chưa được inject. "
-                    "Chunks chỉ được lưu vào Markdown, chưa vào Qdrant."
-                )
-
-            # Bước 4: Di chuyển file gốc sang 02_Knowledge/ (đánh dấu đã xử lý)
-            # [FIX] Xử lý FileExistsError khi cùng file được drop 2 lần:
-            # thêm timestamp vào tên để không ghi đè file cũ
-            dest_path = os.path.join(self.knowledge_path, path.name)
-            if os.path.exists(dest_path):
-                from datetime import datetime as _dt
-                stem, ext = os.path.splitext(path.name)
-                ts = _dt.now().strftime("%Y%m%d_%H%M%S")
-                dest_path = os.path.join(self.knowledge_path, f"{stem}_{ts}{ext}")
-                logger.warning("[Watchdog] File trùng tên, đổi thành: %s", os.path.basename(dest_path))
-            shutil.move(file_path, dest_path)
-            logger.info(f"[Watchdog] 📦 Đã lưu file gốc vào: {dest_path}")
-
-
+                await loop.run_in_executor(None, self._save_markdown, final_path, chunks)
+                await loop.run_in_executor(None, self._ingest_chunks_sync, chunks)
         except Exception as e:
-            logger.error(f"[Watchdog] ❌ Lỗi xử lý file '{path.name}': {e}", exc_info=True)
+            logger.error("[Watchdog] Lỗi xử lý file '%s': %s", path.name, e, exc_info=True)
+            if os.path.exists(final_path):
+                self._quarantine_failed_file(final_path, str(e))
 
     def _save_markdown(self, file_path: str, chunks: list) -> str:
-        """Lưu kết quả bóc tách thành file Markdown trong 02_Knowledge/."""
         stem = Path(file_path).stem
         md_path = os.path.join(self.knowledge_path, f"{stem}.md")
         ext = Path(file_path).suffix.lower()
-
         with open(md_path, "w", encoding="utf-8") as f:
-            f.write(f"# {stem}\n")
-            f.write(f"<!-- Source: {Path(file_path).name} -->\n\n")
+            f.write(f"# {stem}\n<!-- Source: {Path(file_path).name} -->\n\n")
             for chunk in chunks:
                 label = "Page" if ext == ".pdf" else "Slide"
-                f.write(f"<!-- {label} {chunk['page']} -->\n")
-                f.write(chunk["text"] + "\n\n---\n\n")
-
-        logger.info(f"[Watchdog] 📝 Đã lưu Markdown: {md_path}")
+                f.write(f"<!-- {label} {chunk.get('page', 0)} -->\n{chunk.get('text', '')}\n\n---\n\n")
         return md_path
 
 
-# ─── Hàm tiện lợi khởi động từ main.py ───────────────────────────────────────
 def start_watcher(
     vault_path: str,
-    hybrid_rag=None,
+    hybrid_rag: Any = None,
+    llm_client: Any = None,
+    profile_path: Optional[str] = None,
+    on_profile_changed: Optional[Callable[[], None]] = None,
+    on_document_ingested: Optional[Callable[[str, list, Any], Any]] = None,
 ) -> InboxWatcher:
-    """
-    Khởi động InboxWatcher và trả về instance để main.py có thể stop() khi cần.
-
-    Args:
-        vault_path : Đường dẫn gốc của Obsidian Vault.
-        hybrid_rag : Instance HybridRAG (optional, inject sau khi DB sẵn sàng).
-
-    Returns:
-        InboxWatcher đang chạy ngầm.
-    """
-    inbox_path = os.path.join(vault_path, "01_Inbox")
-    knowledge_path = os.path.join(vault_path, "02_Knowledge")
-
+    """Khởi động InboxWatcher và trả về instance để main.py quản lý vòng đời."""
     watcher = InboxWatcher(
-        inbox_path=inbox_path,
-        knowledge_path=knowledge_path,
+        inbox_path=os.path.join(vault_path, "01_Inbox"),
+        knowledge_path=os.path.join(vault_path, "02_Knowledge"),
         hybrid_rag=hybrid_rag,
+        llm_client=llm_client,
+        profile_path=profile_path,
+        on_profile_changed=on_profile_changed,
+        on_document_ingested=on_document_ingested,
     )
     watcher.start()
     return watcher
-
-
-# ─── Test nhanh khi chạy trực tiếp ───────────────────────────────────────────
-if __name__ == "__main__":
-    import time
-
-    # Dùng thư mục trong dự án để test (không cần Obsidian thật)
-    TEST_VAULT = os.path.join(os.path.dirname(__file__), "../../Obsidian_Vault")
-
-    print(f"[TEST] Khởi động WatchdogListener trên: {TEST_VAULT}/01_Inbox")
-    print("[TEST] Hãy thử thả một file PDF vào thư mục 01_Inbox/ và xem log!")
-    print("[TEST] Nhấn Ctrl+C để dừng.\n")
-
-    watcher = start_watcher(vault_path=TEST_VAULT)
-
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        print("\n[TEST] Đang dừng watchdog...")
-        watcher.stop()
-        print("[TEST] Đã dừng.")
